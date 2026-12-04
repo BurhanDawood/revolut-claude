@@ -365,6 +365,11 @@ async function rxNormaliseBalances(parsed) {
 // and a real withdrawal still do. If the open orders cannot be read, #537 leaves reserved as it was: a card hold is then seen when it
 // settles instead of when it is authorised (later, never false).
 function rxCash(a) { return (parseFloat(a && a.available) || 0) + (parseFloat(a && a.reserved) || 0); }   // (pure, tested)
+// #666 (Dev task #443, 4 Dec): THE trade detector's quantity for a /balances row - available + Revolut's own reserved (reserved_raw when
+// #537 moved part of it to `locked`). A card hold moves coin available -> reserved and leaves this unchanged, so a hold is never a trade.
+// Before #666 the per-coin detector read this, but the full-exit check read the locked-aware available + reserved: SOL 3 Dec 18:29Z
+// (available 0, 0.154574 on a card hold) flipped between "full exit" and "re-entry" every 5 min - 143 phantom rows by 4 Dec 08:50.
+function rxDetectQty(a) { return (parseFloat(a && a.available) || 0) + (parseFloat(a && (a.reserved_raw != null ? a.reserved_raw : a.reserved)) || 0); }   // (pure, tested)
 function rxOrdersHeld(orders) {   // what this account's active orders hold, per currency
   const held = {}, uncapped = new Set();
   for (const o of orders) {
@@ -383,6 +388,19 @@ function rxOrdersHeld(orders) {   // what this account's active orders hold, per
     } else { uncapped.add(base); uncapped.add(quote); }
   }
   return { held, uncapped };
+}
+
+// #666 a coin gone from the balances. The part a card payment recorded at its hold accounts for is that payment settling (#486
+// cardSpendSettles, exactly as the per-coin detector does for a partial drop); only the rest is logged as a sale. Lots follow either way.
+async function fullExit666(sym, prevQty, exitPrice) {
+  console.log(`Balance change detected: ${sym} from ${prevQty} to 0 action: sell (full exit)`);
+  const coin = String(sym).replace(/-USD$/, '');
+  const card = await cardSpendSettles(coin, prevQty).catch(e => { console.error('[card] #666 full-exit settle check failed:', e.message); return 0; });
+  const sellQty = Math.max(0, prevQty - (Number(card) || 0));
+  if (card > 0) console.log('[card] #666 ' + sym + ': ' + card + ' of the ' + prevQty + ' exit is card spending already recorded - ' + (sellQty * exitPrice >= 0.10 ? 'the rest is logged as a sale' : 'no sale logged'));
+  if (sellQty * exitPrice >= 0.10) bootSafeAutoLog(sym, 'sell', exitPrice, -sellQty, 0).catch(e => console.error('autoLogTrade failed:', e.message));   // #636
+  syncRevolutLotsDownToBalance(sym).catch(() => {});   // #347
+  return { card: Number(card) || 0, sold: sellQty * exitPrice >= 0.10 ? sellQty : 0 };
 }
 
 // #636 (system check batch B, Fable pre-ship): restart safety. From the moment Railway sends SIGTERM (globalThis.__rxShutdown), no NEW order
@@ -4406,6 +4424,71 @@ async function cardSpendWatchTick() {
     return { ok: false, error: e.message, ...done };
   } finally { _cardWatchBusy = false; }
 }
+// #666 (Dev task #443 items 3-4, 4 Dec): ONE-TIME clean-up of the phantom SOL rows the full-exit flip wrote from 3 Dec 18:29Z (j5076 on):
+// SOL rows of exactly 0.154574, detected (no Revolut X trade id), after Bryan's real sale j5075. Each row is archived in
+// archived_journal (restorable, as void_journal #25) and deleted with what it wrote: coin_cash_flows, the manual exec_decisions audit
+// row, the position_tranches lot of a phantom buy, its tax lot; a real tax lot a phantom sale closed is re-opened (only whole
+// 0.154574 closures at a phantom sale's price - anything else is left and reported). entry_prices SOL: cycle_count back by one per
+// phantom buy (each was counted as a cycle buy-back), entry and last-sold back to the last real buy (j5072) and sale (j5075).
+// Refuses (changes nothing, says so) if buys and sells differ by more than one. Marked done in system_config 'phantom666'.
+const PHANTOM666 = { coin: 'SOL', qty: 0.154574, after_id: 5075, from: '2026-12-03 18:29:00', key: 'phantom666' };
+async function phantom666Cleanup() {
+  const P = PHANTOM666, sym = P.coin + '-USD';
+  const [done] = await db.execute('SELECT config_value FROM system_config WHERE config_key = ?', [P.key]);
+  if (done.length) return { skipped: 'already done', was: String(done[0].config_value).slice(0, 200) };
+  const [rows] = await db.execute("SELECT * FROM trading_journal WHERE symbol = ? AND action IN ('buy', 'sell') AND id > ? AND created_at >= ? AND ABS(quantity - ?) < 0.0000005 AND venue_tx_id IS NULL AND (source IS NULL OR source = 'auto_detected') AND tool_key = 'manual' ORDER BY id",
+    [P.coin, P.after_id, P.from, P.qty]);
+  const buys = rows.filter(r => r.action === 'buy'), sells = rows.filter(r => r.action === 'sell');
+  const mark = async (o) => db.execute("INSERT INTO system_config (config_key, config_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)", [P.key, JSON.stringify({ at: new Date().toISOString(), ...o }).slice(0, 4000)]);
+  if (!rows.length) { await mark({ rows: 0 }); return { ok: true, rows: 0 }; }
+  if (Math.abs(buys.length - sells.length) > 1 || rows.length > 3000) {
+    const why = buys.length + ' buys and ' + sells.length + ' sells - not the expected flip pattern';
+    await sendTelegram('⚠️ #666 SOL phantom clean-up REFUSED: ' + why + '. Nothing was changed; Dev will look.').catch(() => {});
+    return { ok: false, refused: why };
+  }
+  const ids = rows.map(r => r.id), buyIds = buys.map(r => r.id), q = (a) => a.map(() => '?').join(',');
+  const sellPx = sells.map(r => Number(r.price)).filter(p => p > 0);
+  const n = { journal: 0, cash_flows: 0, decisions: 0, tranches: 0, tax_lots_deleted: 0, tax_lots_reopened: 0, tax_hand_check: [], cycles_from: null, cycles_to: null, links: '' };
+  const [[rbl]] = await db.execute('SELECT COUNT(*) AS n FROM rebalance_log WHERE out_journal_id IN (' + q(ids) + ') OR in_journal_id IN (' + q(ids) + ')', [...ids, ...ids]).catch(() => [[{ n: '?' }]]);
+  const [[tin]] = await db.execute('SELECT COUNT(*) AS n FROM trade_intentions WHERE matched_journal_id IN (' + q(ids) + ')', ids).catch(() => [[{ n: '?' }]]);
+  n.links = 'rebalance_log ' + rbl.n + ', trade_intentions ' + tin.n + ' (left as they are)';
+  const [[lastBuy]] = await db.execute("SELECT price FROM trading_journal WHERE symbol = ? AND action = 'buy' AND id <= ? ORDER BY id DESC LIMIT 1", [P.coin, P.after_id]).then(r => [r[0].length ? r[0] : [null]]);
+  const [[lastSell]] = await db.execute("SELECT created_at FROM trading_journal WHERE symbol = ? AND action = 'sell' AND id <= ? ORDER BY id DESC LIMIT 1", [P.coin, P.after_id]).then(r => [r[0].length ? r[0] : [null]]);
+  let newEntry = null;
+  const conn = await db.getConnection();
+  try {
+    await conn.beginTransaction();
+    for (const r of rows) await conn.execute('INSERT INTO archived_journal (original_id, row_json, linked_summary, archive_reason) VALUES (?, ?, ?, ?)', [r.id, JSON.stringify(r), 'phantom666', '#666 Dev task #443: SOL card-hold flip, no Revolut X trade']);
+    let [x] = await conn.execute('DELETE FROM coin_cash_flows WHERE journal_id IN (' + q(ids) + ')', ids); n.cash_flows = x.affectedRows;
+    [x] = await conn.execute("DELETE FROM exec_decisions WHERE mode = 'manual' AND journal_id IN (" + q(ids) + ')', ids); n.decisions = x.affectedRows;
+    if (buyIds.length) {
+      const notes = buyIds.map(id => 'Auto-detected buy (#221) - journal ' + id);
+      [x] = await conn.execute("DELETE FROM position_tranches WHERE symbol IN (?, ?) AND exchange <> 'kraken' AND notes IN (" + q(notes) + ')', [P.coin, sym, ...notes]); n.tranches = x.affectedRows;
+      const [cl] = await conn.execute("SELECT id, lot_status, disposal_price, disposed_quantity FROM tax_lots WHERE symbol = ? AND (journal_id IS NULL OR journal_id NOT IN (" + q(buyIds) + ")) AND lot_status IN ('closed', 'partial') AND disposed_at >= ?", [P.coin, ...buyIds, P.from]);
+      const byPhantom = cl.filter(l => Number(l.disposed_quantity) <= P.qty * (1 + 1e-6) && sellPx.some(p => Math.abs(Number(l.disposal_price) - p) <= p * 1e-6));
+      const reopen = byPhantom.filter(l => l.lot_status === 'closed' && Math.abs(Number(l.disposed_quantity) - P.qty) <= P.qty * 1e-6);
+      n.tax_hand_check = byPhantom.filter(l => !reopen.includes(l)).map(l => l.id);
+      if (reopen.length) { [x] = await conn.execute("UPDATE tax_lots SET lot_status = 'open', disposed_at = NULL, disposed_quantity = NULL, disposal_price = NULL, disposal_value_usd = NULL, gain_loss_usd = NULL, holding_days = NULL, is_long_term = NULL WHERE id IN (" + q(reopen.map(l => l.id)) + ')', reopen.map(l => l.id)); n.tax_lots_reopened = x.affectedRows; }
+      [x] = await conn.execute('DELETE FROM tax_lots WHERE symbol = ? AND journal_id IN (' + q(buyIds) + ')', [P.coin, ...buyIds]); n.tax_lots_deleted = x.affectedRows;
+    }
+    [x] = await conn.execute('DELETE FROM trading_journal WHERE id IN (' + q(ids) + ')', ids); n.journal = x.affectedRows;
+    const [ep] = await conn.execute('SELECT cycle_count FROM entry_prices WHERE symbol = ? FOR UPDATE', [sym]);
+    if (ep.length) {
+      n.cycles_from = Number(ep[0].cycle_count) || 0; n.cycles_to = Math.max(0, n.cycles_from - buys.length);
+      newEntry = lastBuy && Number(lastBuy.price) > 0 ? Number(lastBuy.price) : null;
+      await conn.execute('UPDATE entry_prices SET cycle_count = ?, entry_price = COALESCE(?, entry_price), last_sold_price = COALESCE(?, last_sold_price), last_sold_at = COALESCE(?, last_sold_at) WHERE symbol = ?',
+        [n.cycles_to, newEntry, newEntry, lastSell ? lastSell.created_at : null, sym]);
+    }
+    await conn.commit();
+  } catch (e) { await conn.rollback().catch(() => {}); throw e; } finally { conn.release(); }
+  if (newEntry != null) entryPrices.set(sym, newEntry);   // memory follows the database, only after commit
+  const out = { ok: true, rows: n.journal, buys: buys.length, sells: sells.length, first: ids[0], last: ids[ids.length - 1], ...n };
+  await mark(out);
+  await sendTelegram('🧹 <b>SOL phantom trades removed</b> (#666, Dev task #443)\n' + n.journal + ' journal rows (j' + ids[0] + '–j' + ids[ids.length - 1] + ': ' + buys.length + ' buys, ' + sells.length + ' sells) were a card hold read as trades. Archived (restorable) and removed with their lots, tax lots and cash flows.' +
+    (n.cycles_from != null ? '\nSOL cycle count ' + n.cycles_from + ' → ' + n.cycles_to + '.' : '') + (n.tax_hand_check.length ? '\n⚠️ Tax lots to check by hand: ' + n.tax_hand_check.join(', ') : '') + (String(rbl.n) !== '0' || String(tin.n) !== '0' ? '\n⚠️ Links left pointing at removed rows: ' + n.links : '') + '\nYour real SOL sale (j' + P.after_id + ') and the two card payments are untouched.').catch(() => {});
+  return out;
+}
+
 // #486 at settlement: how much of a coin drop is card spends already recorded at the hold. Consumes those rows (oldest first,
 // compare-and-set) and returns the token quantity to NOT log as a sale. Within 3% of the drop = the whole drop.
 // Fable C1 (#486), kept true by #537 C1: a pending hold does not move the DETECTOR's balance - the detector reads the raw total
@@ -16803,6 +16886,7 @@ async function bootSafeAutoLog(symbol, action, price, qtyChange, currentQty) {
   }
   return autoLogTrade(symbol, action, price, qtyChange, currentQty);
 }
+const _echo666Told = new Map();   // #666 coin -> last "balance flip, not logged" Telegram line (one per 6 h)
 async function autoLogTrade(symbol, action, price, qtyChange, currentQty) {
   try {
     const coinBase = symbol.replace('-USD', '');
@@ -16910,6 +16994,24 @@ async function autoLogTrade(symbol, action, price, qtyChange, currentQty) {
         return;
       }
     } catch (e) { console.error('[autoLog] Quantity dedup check error — skipping insert for safety:', e.message); return; } // #5 fail-safe
+    // #666 CHECK 4 (Dev task #443 item 2): a balance that flips back and forth is not trading. If this coin already has a detected
+    // row of the SAME quantity in the last hour with no Revolut X trade behind it (no venue_tx_id), and the venue shows no trade
+    // for this one either, it is the same flip again: not journalled - so no lots, tax lots, cash flows, cycle count or CYCLE
+    // COMPLETE message. A real trade the venue shows is logged as before; a failed check logs as before.
+    if (action === 'buy' || action === 'sell') {
+      try {
+        const [echo] = await db.execute("SELECT id FROM trading_journal WHERE symbol = ? AND action IN ('buy', 'sell') AND venue_tx_id IS NULL AND (source IS NULL OR source = 'auto_detected') AND created_at > DATE_SUB(NOW(), INTERVAL 60 MINUTE) AND ABS(quantity - ?) <= ? ORDER BY id DESC LIMIT 1",
+          [coinBase, absQty, absQty * 1e-6 + 1e-12]);
+        if (echo.length) {
+          const vf = await findDetectedFill(coinBase, action, absQty, Date.now() - 30 * 60000, Date.now() + 60000).catch(e => { console.error('[autoLog] #666 venue lookup failed - logged as before:', e.message); return 'unknown'; });   // senior A1: only "the venue answered, no trade" drops it
+          if (!vf) {
+            console.log('[autoLog] #666 ' + coinBase + ' ' + action + ' of ' + absQty + ' is the same quantity as j' + echo[0].id + ' (last hour, no Revolut X trade behind either) - a balance flip, not logged');
+            if (Date.now() - (_echo666Told.get(coinBase) || 0) > 6 * 3600000) { _echo666Told.set(coinBase, Date.now()); await sendTelegram('⚠️ ' + escTg(coinBase) + ': its balance moved by ' + formatTradeQty(absQty) + ' again with no Revolut X trade behind it - not logged as a trade (#666). Usually a card hold; nothing to do. Tell Dev if it keeps happening.').catch(() => {}); }
+            return;
+          }
+        }
+      } catch (e) { console.error('[autoLog] #666 echo check failed - logged as before:', e.message); }
+    }
     // ──────────────────────────────────────────────────────────────────────────
 
     // Look up most recent Claude recommendation for this coin
@@ -21111,7 +21213,7 @@ async function checkPortfolio() {
       // #537 Fable C1: the trade detector (and its cache, previousBalances) reads the RAW total - available + Revolut's own
       // reserved - so a card hold, its release and a lock (available <-> reserved, raw total unchanged) never look like a trade.
       // Only a settlement moves it, and #486 cardSpendSettles owns that. Holdings and sell sizes elsewhere use the locked-aware figure.
-      const available = parseFloat(asset.available || 0) + parseFloat((asset.reserved_raw != null ? asset.reserved_raw : asset.reserved) || 0); // #71: total holdings (#537 raw)
+      const available = rxDetectQty(asset); // #71: total holdings (#537 raw; #666 one helper, shared with the full-exit check)
       if (available <= 0) continue;
 
       const symbol = `${asset.currency}-USD`;
@@ -21406,17 +21508,13 @@ async function checkPortfolio() {
     if (portfolioCheckCount > 1 || (portfolioCheckCount === 1 && _bootBaselineOk)) {   // #636
       const currentSymbols = new Set(
         balances
-          .filter(a => a.currency && !SKIP_CURRENCIES.includes(a.currency) && (parseFloat(a.available || 0) + parseFloat(a.reserved || 0)) > 0) // #253: total holdings (available + reserved), not available-only; a card-auth or resting-limit reserve on a whole position otherwise fakes a full exit
+          .filter(a => a.currency && !SKIP_CURRENCIES.includes(a.currency) && rxDetectQty(a) > 0) // #253: total holdings (available + reserved), not available-only; a card-auth or resting-limit reserve on a whole position otherwise fakes a full exit. #666 the RAW reserved, as the detector above (a coin wholly on a card hold is still held)
           .map(a => `${a.currency}-USD`)
       );
       for (const [sym, prevQty] of previousBalances) {
         if (!currentSymbols.has(sym) && prevQty > 0) {
           const exitPrice = priceMap[sym];
-          if (exitPrice) {
-            console.log(`Balance change detected: ${sym} from ${prevQty} to 0 action: sell (full exit)`);
-            bootSafeAutoLog(sym, 'sell', exitPrice, -prevQty, 0).catch(e => console.error('autoLogTrade failed:', e.message));   // #636
-            syncRevolutLotsDownToBalance(sym).catch(() => {});   // #347
-          }
+          if (exitPrice) await fullExit666(sym, prevQty, exitPrice);   // #666
           previousBalances.delete(sym);
           await db.execute('DELETE FROM balance_snapshots WHERE symbol = ?', [sym]).catch(() => {});
         }
@@ -24003,6 +24101,7 @@ setTimeout(() => { agentBootCleanup().catch(e => console.error('[agent] boot cle
 setTimeout(() => { agentClockStart().catch(e => console.error('[agent] #549 clock start failed:', e.message)); }, 45 * 1000);
 cron.schedule('10 18 * * 0', () => { pmFollowWeekly().catch(e => console.error('[pm-follow] #559 weekly note failed:', e.message)); }, { timezone: 'Europe/London' });   // #559 Sunday 18:10
 setTimeout(() => { cardSpendWatchTick().catch(() => {}); setInterval(() => { cardSpendWatchTick().catch(() => {}); }, CARD_WATCH.every_ms); }, 90 * 1000);   // #486 coin card spends at the hold
+setTimeout(() => { phantom666Cleanup().then(r => console.log('[phantom] #666 ' + JSON.stringify(r))).catch(e => console.error('[phantom] #666 clean-up failed (tried again at the next boot):', e.message)); }, 10 * 60 * 1000);   // #666 once, after the fixed detector has run
 cron.schedule('15 9 * * *', async () => {   // #416 daily brief (Bryan 24 Sep): snapshot + Gemini news; replaces the 'open Claude PM' reminder (now the brief's last line)
   try { await sendMorningBriefing(); }
   catch (e) { console.error('[brief] 09:15 cron failed:', e.message); await sendTelegram('\u274c Morning brief failed: ' + escTg(e.message)); }
@@ -33194,7 +33293,7 @@ let _pmClient = null, _pmClientP = null;
 // watcher has stopped seeing prices (stale baseline). A finding is reported only once it has held for two runs in a row
 // (no flicker), then again at most every 24 h while it lasts, and once more when it clears. It reports to the Dev thread
 // (a team note from 'system') and as one Telegram line. No model call, no write outside its own state row and the note.
-const SYS_HEALTH = { every_min: 30, repeat_h: 24, stale_grace_min: 30, auto_off_h: 72, auto_off_per_run: 2 };   // #586 Bryan "72 hours"; PM #541 "suggest 2" a run
+const SYS_HEALTH = { every_min: 30, repeat_h: 24, stale_grace_min: 30, auto_off_h: 1, auto_off_per_run: 2 };   // #586 PM #541 "suggest 2" a run. #666 (Dev task #443 item 5, 4 Dec): auto_off_h 72 -> 1 - a loop with nothing sellable is switched off at the first report (was Bryan's 72 h of 7 Oct)
 function sysHealthFindings(a, rules, nowMs = Date.now()) {
   const out = [], add = (key, coin, text) => out.push({ key, coin, text });
   if (!a || typeof a !== 'object') return out;
@@ -33208,11 +33307,14 @@ function sysHealthFindings(a, rules, nowMs = Date.now()) {
   for (const l of Array.isArray(a.loops) ? a.loops : []) {
     const c = String(l && l.coin || '').toUpperCase(); if (!/^[A-Z0-9]{1,15}$/.test(c) || Number(l.loop_enabled) !== 1) continue;
     const bl = Array.isArray(l.blocked_by) ? l.blocked_by : [];
-    if (bl.includes('no floor (fails safe)')) add('nofloor:' + c, c, c + ': loop is on but has no floor (no real cost, no override) - it cannot sell');
-    if (/^BELOW COST/.test(String(l.floor_vs_cost || ''))) add('belowcost:' + c, c, c + ': floor is ' + String(l.floor_vs_cost).toLowerCase());
-    if (l.stop_clearance && l.stop_clearance.pass === false) add('clearance:' + c, c, c + ': the lowest stop cannot clear the floor (' + l.stop_clearance.clearance_pct + '% vs ' + l.stop_clearance.required_pct + '% needed) - a breach would be refused');
     const live = (Array.isArray(rules) ? rules : []).some(r => String(r.symbol || '').toUpperCase() === c + '-USD' && Number(r.sale_price) > 0);   // mid-cycle: sold, waiting to buy back - empty is expected
-    if (!live && a.balances_read === true && !(typeof KRAKEN_MONITORED_COINS !== 'undefined' && KRAKEN_MONITORED_COINS.includes(c + '-USD')) && (bl.includes('dust (< $1)') || l.held_usd === 0)) { if (!(Array.isArray(a.tangem_held) && a.tangem_held.includes(c))) { add('orphan:' + c, c, c + ': loop is on but nothing is held ($' + (l.held_usd == null ? '?' : l.held_usd) + ') and no cycle is running'); out[out.length - 1].held = l.held_usd == null ? null : Number(l.held_usd); } }   // #586 C4 a coin held on Tangem is not an orphan   // #585 only on a real balance read (a failed read shows every coin as 0), never a Kraken-held coin
+    const empty = !live && a.balances_read === true && !(typeof KRAKEN_MONITORED_COINS !== 'undefined' && KRAKEN_MONITORED_COINS.includes(c + '-USD')) && (bl.includes('dust (< $1)') || l.held_usd === 0) && !(Array.isArray(a.tangem_held) && a.tangem_held.includes(c));   // #586 C4 a coin held on Tangem is not an orphan   // #585 only on a real balance read (a failed read shows every coin as 0), never a Kraken-held coin
+    if (!empty) {   // #666 a loop with nothing to sell reports that once (orphan, switched off) - not also its floor and stop, which cannot act on nothing (JTO 3-4 Dec)
+      if (bl.includes('no floor (fails safe)')) add('nofloor:' + c, c, c + ': loop is on but has no floor (no real cost, no override) - it cannot sell');
+      if (/^BELOW COST/.test(String(l.floor_vs_cost || ''))) add('belowcost:' + c, c, c + ': floor is ' + String(l.floor_vs_cost).toLowerCase());
+      if (l.stop_clearance && l.stop_clearance.pass === false) add('clearance:' + c, c, c + ': the lowest stop cannot clear the floor (' + l.stop_clearance.clearance_pct + '% vs ' + l.stop_clearance.required_pct + '% needed) - a breach would be refused');
+    }
+    if (empty) { add('orphan:' + c, c, c + ': loop is on but nothing is held ($' + (l.held_usd == null ? '?' : l.held_usd) + ') and no cycle is running'); out[out.length - 1].held = l.held_usd == null ? null : Number(l.held_usd); }
   }
   for (const c0 of Array.isArray(a.buy_side_alert_only) ? a.buy_side_alert_only : []) { const c = String(c0).toUpperCase(); if (/^[A-Z0-9]{1,15}$/.test(c)) add('buyside:' + c, c, c + ': its buy-back leg can only alert (it cannot buy)'); }
   for (const r of Array.isArray(rules) ? rules : []) {
@@ -33304,6 +33406,7 @@ async function sysHealthAutoOff(findings, state, nowMs = Date.now()) {
     && state && state[f.key] && nowMs - Number(state[f.key].first) >= SYS_HEALTH.auto_off_h * 3600000).slice(0, SYS_HEALTH.auto_off_per_run);
   const done = [];
   for (const f of due) {
+    if (typeof _rxLockedNow !== 'undefined' && _rxLockedNow.has(f.coin)) { console.log('[health] #666 ' + f.coin + ' reads empty but has coin on a card hold (locked) - loop left on'); continue; }   // #666 senior A3: still owned; a released hold would leave the loop off with no message
     const hours = Math.floor((nowMs - Number(state[f.key].first)) / 3600000), held = f.held == null ? '?' : f.held;
     try { if (await loopAutoOff(f.coin + '-USD', 'nothing held for ' + hours + ' h (balance read $' + held + '), no cycle running')) done.push({ coin: f.coin, hours, held }); }
     catch (e) { console.error('[health] #586 ' + f.coin + ' auto-off failed (tried again next run):', e.message); }
