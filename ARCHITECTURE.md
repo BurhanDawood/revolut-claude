@@ -212,6 +212,10 @@ The **trade detector** (`previousBalances`, the 5-min loop, its full-exit check 
 ### 2.8 Reconciliation (#55)
 Nightly at 3 AM: compares Revolut `/balances` (available) + Kraken balances against non-legacy tranche sums per `symbol,exchange`. Tolerance 0.5%; skips untracked/dust; tags `system > available` as possible open-order (a resting limit reserves coin). Telegram only on *new* drift. This institutionalised the manual ground-truth check that originally caught the #47 phantom-tranche bug.
 
+### 2.8m His decisions vs BTC (#680, desk #70 H5)
+
+- `vs_bryan.decisions_vs_btc`: every buy/sell in the window with its 7-day move (`move_7d_pct`) scored against BTC's daily closes over the same 7 days (a sale scores well if the coin then fell more than BTC). `bryan` = tool_key manual / detector / pm_logged / funded_buy / limit_fill / none; everything else (loops, trails, sweeps, auto rules, ladders, the agent) is `system`, counted for neither side (Fable H5). Her coins and cash are left out. Works from the clock start, not only from tonight.
+
 ### 2.8l Head-to-head on the agent page and in the PM agent's review (#679, desk #70 phase 3)
 
 - The /agent page's go-live card adds a "You vs the trader" line from `scorecard.vs_bryan`: percentages only (Fable H7), or "recording since ..." until two daily closes exist.
@@ -523,6 +527,7 @@ The **`dev_log`** and the spec desk are the live boards. Open after the 13 Oct s
 
 | Batch | Date | What changed |
 | --- | --- | --- |
+| #680 | 2026-12-08 | His buy/sell decisions scored 7 days on vs BTC, system trades in their own column (§2.8m, desk #70 H5). Records only. |
 | #679 | 2026-12-08 | "You vs the trader" on the /agent page (percentages only) and in the PM agent's reviews (§2.8l, desk #70 phase 3). |
 | #678 | 2026-12-08 | Daily closes for traded coins that have none, one coin every 20 min (§2.8k, desk #66 phase 2); screen moves read by date. |
 | #677 | 2026-12-08 | The traded universe (§2.8j, desk #66 phase 1): every coin he has traded stays in view, with a screen (bz1, moves, ran-since-exit flags), manage_universe, and the top flags in the PM agent's watch. Display only. |

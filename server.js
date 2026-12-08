@@ -24397,6 +24397,26 @@ function meqTwr(days, flows) {
   for (let i = 1; i < days.length; i++) { const p = days[i - 1].usd; if (!(p > 0)) continue; g *= (days[i].usd - (flows.get(days[i].d) || 0)) / p; }
   return (g - 1) * 100;
 }
+// #680 desk #70 H5: each of his buy/sell decisions in the window scored 7 days on against BTC (a buy: the coin's move minus BTC's;
+// a sale: BTC's minus the coin's, so a sale before a fall scores well). HIS decisions are the ones he made (tool_key manual, detector =
+// trades he placed on Revolut himself, pm_logged, funded_buy, limit_fill, or none); the rest (loops, trails, sweeps, auto rules, ladders,
+// spike sales, the agent) are SYSTEM and counted for neither side. Her coins and cash are left out. rows: journal rows with move_7d_pct.
+const MEQ_HIS_KEYS = ['manual', 'detector', 'pm_logged', 'funded_buy', 'limit_fill', ''];
+function meqBtcAt(btc, day) { let x = null; for (const b of btc) { if (b.d <= day) x = b; else break; } return x && x.d >= new Date(Date.parse(day + 'T00:00:00Z') - 3 * 86400000).toISOString().slice(0, 10) ? x.c : null; }
+function meqScoreDecisions(rows, btc, fc, extra) {
+  const g = { bryan: [], system: [] };
+  for (const r of rows) {
+    const c = coinSym(r.symbol), mv = r.move_7d_pct == null ? null : Number(r.move_7d_pct); if (!c || mv == null || !isFinite(mv)) continue;
+    if (['USD', 'USDT', 'EUR', 'GBP'].includes(c)) continue;
+    const d = String(r.day), d7 = new Date(Date.parse(d + 'T00:00:00Z') + 7 * 86400000).toISOString().slice(0, 10);
+    if (!meqHis(c, d, fc, extra)) continue;
+    const b0 = meqBtcAt(btc, d), b1 = meqBtcAt(btc, d7); if (!(b0 > 0 && b1 > 0)) continue;
+    const bm = (b1 / b0 - 1) * 100, buy = String(r.action) === 'buy';
+    (MEQ_HIS_KEYS.includes(String(r.tool_key || '')) ? g.bryan : g.system).push(buy ? mv - bm : bm - mv);
+  }
+  const sum = a => ({ scored: a.length, beat_btc: a.filter(v => v > 0).length, avg_vs_btc_pts: a.length ? Math.round(a.reduce((s, v) => s + v, 0) / a.length * 100) / 100 : null });
+  return { bryan: sum(g.bryan), system: sum(g.system) };
+}
 async function manualVsBryan(winStartMs, nowMs = Date.now()) {   // the vs_bryan block of the agent scorecard (H2: inside it, same window)
   await meqTable();
   const from = new Date(winStartMs).toLocaleDateString('en-CA', { timeZone: 'Europe/London' });
@@ -24404,9 +24424,17 @@ async function manualVsBryan(winStartMs, nowMs = Date.now()) {   // the vs_bryan
   let extra = []; try { const [x] = await db.execute("SELECT config_value FROM system_config WHERE config_key = 'meq_exclude'"); const v = x.length ? JSON.parse(x[0].config_value) : []; if (Array.isArray(v)) extra = v.map(s => String(s).toUpperCase()).filter(s => /^[A-Z0-9]{1,15}$/.test(s)); } catch (e) { extra = []; }
   const fc = await familyCfg().catch(() => null);
   const days = meqDays(rows, fc, extra).filter(g => g.usd > 0);
+  let decisions = null;   // #680 H5
+  try {
+    const [jd] = await db.execute("SELECT DATE_FORMAT(created_at, '%Y-%m-%d') AS day, symbol, action, tool_key, move_7d_pct FROM trading_journal WHERE action IN ('buy', 'sell') AND move_7d_pct IS NOT NULL AND created_at >= ?", [new Date(winStartMs)]);
+    const btc = ((await bzLoad())['BTC'] || []).map(b => ({ d: b.d, c: b.c }));
+    decisions = { ...meqScoreDecisions(jd, btc, fc, extra), window_from: from, about: 'each buy/sell scored 7 days on vs BTC (a sale scores well if the coin then fell more than BTC). bryan = trades he chose; system = loops, trails, sweeps, auto rules, ladders, the agent - counted for neither side. The trader\'s own per-trade figure (per_trade_vs_btc) scores closed round trips, a different yardstick.' };
+  } catch (e) { decisions = { error: e.message }; }
+
   const f2 = x => (x == null || !isFinite(x) ? null : Math.round(x * 100) / 100);
   const base = { recording_since: days.length ? days[0].d : null, days_recorded: days.length, excluded: ['USDC', ...(fc && fc.coin ? [fc.coin + ' (hers since ' + (fc.since || '?') + ')'] : []), ...extra],
     flows_adjusted: false, note: 'Phase 1 (#675): his book is recorded per coin each day from ' + (days.length ? days[0].d : 'tonight') + '. Not yet adjusted for deposits, withdrawals and card payments (phase 2): a deposit shows as a gain and a card payment as a loss, so this is not yet a fair score. Advisory only - nothing here decides real money (H1).' };
+  base.decisions_vs_btc = decisions;   // #680
   if (days.length < 2) return base;
   const a = days[0], z = days[days.length - 1];
   let peak = a.usd, dd = 0; for (const g of days) { if (g.usd > peak) peak = g.usd; dd = Math.max(dd, (peak - g.usd) / peak * 100); }
