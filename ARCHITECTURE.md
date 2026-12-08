@@ -212,6 +212,12 @@ The **trade detector** (`previousBalances`, the 5-min loop, its full-exit check 
 ### 2.8 Reconciliation (#55)
 Nightly at 3 AM: compares Revolut `/balances` (available) + Kraken balances against non-legacy tranche sums per `symbol,exchange`. Tolerance 0.5%; skips untracked/dust; tags `system > available` as possible open-order (a resting limit reserves coin). Telegram only on *new* drift. This institutionalised the manual ground-truth check that originally caught the #47 phantom-tranche bug.
 
+### 2.8g PM findings pushed to the phone (#674, desk #68)
+
+- `team_notes` write with `push: true` (claude_pm -> bryan only; the in-app PM agent cannot push) saves the note as before, then `pmFindingPush` sends `🔎 PM finding: <title>` through `sendTelegram`, so the phone push, the Notifications feed, phone settings and family picks all apply. New phone category `pm` ("PM findings", default on, vibrate, no sound) and alert family `pmfind` (default keep). Categories added after app-v10 use the shared sound channels (`APP_PUSH_CH3_CATS`).
+- Limits: one push per coin per 4 h and 12 per London day, held in memory (a restart forgets them). `severity: 'act'` makes the header 🚨 and wakes the phone in quiet hours only when the server finds a loop armed/sold/bought back, a daily-close line broken or a trigger fired in the text (Fable N3).
+- Not yet: the useful / noise marks (Fable N4: a new DASHBOARD_WRITES route, so it goes to Fable before the copy page).
+
 ### 2.8f Paper trader: bounce confirmation and stop moves (#673)
 
 - Desk #73 (agent request 438): `dipConfirmFromBars` adds `bounce_confirmed` - in the 8-15% / RSI zone AND the last closed 1h candle (`t + 1h <= now`) closed above the previous one while itself 8-15% under the 48 h high. `agentStarterCheck` drops a starter without it (`starter_no_bounce`). The watch-list DIP ZONE Telegram line still fires on `in_zone` and says whether the hourly closes have turned up.
@@ -489,6 +495,7 @@ The **`dev_log`** and the spec desk are the live boards. Open after the 13 Oct s
 
 | Batch | Date | What changed |
 | --- | --- | --- |
+| #674 | 2026-12-08 | PM findings reach the phone (§2.8g, desk #68 part 1): team_notes push from the PM thread, category "PM findings", 1 per coin per 4 h. Useful/noise marks later. |
 | #673 | 2026-12-08 | Paper trader (§2.8f): starter buys need a bounce on the closed hourly candles (desk #73); the agent can move the stop on a held position without trading (desk #67). Paper only. |
 | #672 | 2026-12-08 | UNI burn tracker (PM note 170, §2.8e): daily DefiLlama holders revenue (total + Robinhood Chain) / UNI close = UNI burned; 3-day average vs 50,000 a day in macro context and the PM agent watch; note + Telegram only on a crossing. Records only. |
 | #671 | 2026-12-08 | Leverage-reset signal (PM note 163, §2.8d): hourly Fear & Greed + Hyperliquid funding / open interest in `market_regime`; 2-of-3 reset judgement in macro context and the PM agent watch; Telegram + team note only on a crossing. Records only. |

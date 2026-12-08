@@ -872,7 +872,7 @@ function appPushMirror(message, replyMarkup, inboxP) {
     if (at.treatment !== 'keep') { const res = at.treatment === 'drop' ? 'dropped (' + at.fam + ')' : at.treatment + ' - feed only'; appPushRecent(note, res); return res; }
     if (RIP_ALARM_TITLE.test(note.title)) { note.alarm = true; note.cat = 'needs'; note.route = { send: true, sound: true, vibrate: true, result: 'alarm' }; }   // #514 rings through quiet hours, switches and the cap
     else {
-    note.route = appPushRoute(note.cat);   // #498 Bryan's settings: category on/off, sound, vibrate, quiet hours
+    note.route = appPushRoute(note.cat, appPushPrefs, Date.now(), note.cat === 'pm' && /^🚨 PM finding/.test(note.title));   // #498 Bryan's settings: category on/off, sound, vibrate, quiet hours; #674 a checked PM act finding is not hushed by quiet hours
     if (!note.route.send) { appPushRecent(note, 'off - not sent'); return 'off - not sent'; }
     if (!appPushAllow(note.cat)) { appPushStats.dropped++; appPushRecent(note, 'held back - hourly cap'); return 'held back - hourly cap'; }
     }
@@ -895,15 +895,18 @@ const APP_PUSH_CATS = [
   { id: 'price', name: 'Price moves', desc: 'Dips, spikes, pumps, targets and floors hit' },
   { id: 'loops', name: 'Loops & trails', desc: 'Loops arming, trails, buy-backs, ladders, sales held or skipped' },
   { id: 'agent', name: 'Agent & desk', desc: "The budget agent's runs and paper trades, spec-desk messages" },
+  { id: 'pm', name: 'PM findings', desc: 'Something substantial the PM thread found: a loop armed or sold, a line broken, a coin in its buy zone, a new top idea' },   // #674 desk #68
   { id: 'reports', name: 'Reports', desc: 'Morning brief, weekly reviews, research, summaries' },
   { id: 'system', name: 'System', desc: 'Backups, restarts, price history, connection problems, anything else' },
 ];
 const APP_PUSH_CAT_IDS = APP_PUSH_CATS.map(c => c.id);
+const APP_PUSH_CH3_CATS = ['needs', 'money', 'price', 'loops', 'agent', 'reports', 'system'];   // #674 app-v10 made a channel for each of these; a newer category uses the shared sound channels
 const APP_PUSH_DEFAULTS = { quiet: { on: true, from: '23:00', to: '07:00' }, cats: {
   needs: { on: true, sound: true, vibrate: true }, money: { on: true, sound: true, vibrate: true },
   price: { on: true, sound: false, vibrate: true }, loops: { on: true, sound: false, vibrate: true }, agent: { on: true, sound: false, vibrate: true },
-  reports: { on: true, sound: false, vibrate: false }, system: { on: true, sound: false, vibrate: false } } };
+  reports: { on: true, sound: false, vibrate: false }, system: { on: true, sound: false, vibrate: false }, pm: { on: true, sound: false, vibrate: true } } };
 const APP_PUSH_RULES = [
+  ['pm', /^(🔎|🚨) PM finding/],   // #674 desk #68: only pmFindingPush writes this header (first, before the PM agent's rule)
   ['agent', /^(🧭|⚠️) PM agent/],   // #548 the PM agent (before 'needs': its memo may quote words like halted)
   ['needs', /APPROVAL NEEDED|YOUR CALL|your call|manual (action|review)|review needed|Manual buy|for your confirmation|Possible duplicate|please review|REVIEW BUY|you can fund|LAST CALL|HALTED|WATCHDOG|STUCK|could not be cancelled|still refusing|short by \$|CAPITAL INTEGRITY|RECONCILIATION|unaudited|AUTO-EXEC FAILED|trade failed|ORDER FAILED|BUY FAILED|AUTO-TRAIL FAILED|ARM FAILED|New app device|Device limit|Not you\?/],
   ['agent', /\[paper\]|Agent run|Agent - weekly|Agent alert|Agent tools|Agent fill|Agent frozen|Senior agent|senior first pass|agent's ledger|to its ledger|No reply needed|Spec ready|spec desk|Fable's (call|verdict)/i],
@@ -954,10 +957,10 @@ function appPushQuietNow(prefs = appPushPrefs, nowMs = Date.now()) {
   return q.from < q.to ? (t >= q.from && t < q.to) : (t >= q.from || t < q.to);   // 23:00-07:00 spans midnight
 }
 // What happens to a message of this category now: { send, sound, vibrate, result }.
-function appPushRoute(cat, prefs = appPushPrefs, nowMs = Date.now()) {
+function appPushRoute(cat, prefs = appPushPrefs, nowMs = Date.now(), wake = false) {   // #674 wake: a PM 'act' finding the server checked (N3)
   const c = prefs.cats[cat] || prefs.cats.system;
   if (!c.on && cat !== 'needs') return { send: false, result: 'off' };
-  const quiet = cat !== 'needs' && appPushQuietNow(prefs, nowMs);
+  const quiet = cat !== 'needs' && !wake && appPushQuietNow(prefs, nowMs);
   const sound = !quiet && !!c.sound, vibrate = !quiet && !!c.vibrate;
   return { send: true, sound, vibrate, result: quiet ? 'quiet hours' : sound && vibrate ? 'sound + vibrate' : sound ? 'sound' : vibrate ? 'vibrate' : 'silent' };
 }
@@ -967,7 +970,7 @@ function appPushRoute(cat, prefs = appPushPrefs, nowMs = Date.now()) {
 // channel; Sound off still uses rx_buzz / rx_quiet, so Vibrate-only, Silent and quiet hours work exactly as before.
 function appPushChannelFor(route, caps, cat) {
   const cp = String(caps || '');
-  if (/\bch3\b/.test(cp) && route.sound && APP_PUSH_CAT_IDS.includes(cat)) return 'rx_c_' + cat;
+  if (/\bch3\b/.test(cp) && route.sound && APP_PUSH_CH3_CATS.includes(cat)) return 'rx_c_' + cat;   // #674 only the channels the app created
   if (/\bch[23]\b/.test(cp)) return route.sound && route.vibrate ? 'rx_loud' : route.sound ? 'rx_sound' : route.vibrate ? 'rx_buzz' : 'rx_quiet';
   return route.sound || route.vibrate ? 'alerts' : 'info';
 }
@@ -1087,12 +1090,13 @@ const ALERT_TREATMENTS = ['keep', 'quiet', 'digest', 'drop'];
 const ALERT_FAMILY_DEFAULTS = { approvals: 'keep', failures: 'keep', moneyq: 'keep', funded: 'keep', deskcall: 'keep', security: 'keep',
   mytrades: 'keep', autotrades: 'keep', card: 'keep', cash: 'quiet', targets: 'keep', trails: 'keep', rules: 'quiet', secondary: 'drop',
   bigmoves: 'keep', broad: 'digest', watch: 'quiet', arming: 'quiet', blocked: 'quiet', insurance: 'digest', health: 'digest', away: 'quiet',
-  shadow: 'drop', agent: 'digest', deskfyi: 'quiet', brief: 'keep', reviews: 'digest', system: 'drop', resync: 'quiet', echo: 'quiet' };
-const ALERT_FAMILY_NAMES = { broad: 'Broad market moves', insurance: 'Loop insurance', health: 'Loop health', agent: 'Paper agent', reviews: 'Follow-ups and reviews' };
+  shadow: 'drop', agent: 'digest', deskfyi: 'quiet', brief: 'keep', reviews: 'digest', system: 'drop', resync: 'quiet', echo: 'quiet', pmfind: 'keep' };
+const ALERT_FAMILY_NAMES = { pmfind: 'PM findings', broad: 'Broad market moves', insurance: 'Loop insurance', health: 'Loop health', agent: 'Paper agent', reviews: 'Follow-ups and reviews' };
 // Failures and decisions: never quieted by a family pick (they belong to "Needs you").
 const ALERT_LOUD = /RIP ALARM|APPROVAL NEEDED|YOUR CALL|FAILED|WATCHDOG|CAPITAL INTEGRITY|unaudited|short by \$|could not be cancelled|still refusing|HALTED|[Ff]rozen|→ DEAD|Not you\?|New app device|Device limit|for your confirmation|Possible duplicate|LAST CALL|you can fund/;
 // First match wins. Tested against the text with tags stripped (the whole message, not only the title).
 const ALERT_FAMILY_RULES = [
+  ['pmfind', /^(🔎|🚨) PM finding/],   // #674 desk #68
   ['agent', /^(🧭|⚠️) PM agent/],   // #548 the PM agent: the paper agent's family
   ['echo', /^📱 Answered from the app|^HOLD [A-Z0-9]{2,12}\b|^Holding [A-Z0-9]{2,12} @/],
   ['approvals', /SELL REQUEST|BUY REQUEST|LADDER SELL|^⏪ UNDO|APPROVAL NEEDED|TRADE AUTO-CANCELLED|Reminder \d\/5/],
@@ -26175,12 +26179,16 @@ function createMcpServer() {
       result: z.string().optional().describe('result: the answer (for blocked or declined: why)'),
       state: z.enum(['done', 'blocked', 'declined']).optional().describe('result: done (default) | blocked (cannot answer) | declined'),
       due_hours: z.coerce.number().optional().describe('task: optional, wanted within this many hours'),
+      push: z.boolean().optional().describe('#674 write, claude_pm to bryan only: also push it to his phone and Notifications feed (and Telegram). Only for something substantial: a loop armed/sold/bought back, a daily-close line broken, a buy-list or traded coin entering its entry zone, a trigger firing or bz1 >= 70, a held coin in its trim/target zone, a new Tier-1 idea. Max one per coin per 4 h, 12 a day'),
+      severity: z.enum(['act', 'watch']).optional().describe('#674 push: act wakes the phone in quiet hours ONLY if the text names a loop armed/sold/bought back, a daily close line broken, or a trigger fired (the server checks); default watch'),
     },
-    async ({ action, as, to, title, note, coins, id, outcome, owner, result, state, due_hours } = {}) => {
+    async ({ action, as, to, title, note, coins, id, outcome, owner, result, state, due_hours, push, severity } = {}) => {
       try {
+        if (push === true && !(action === 'write' && as === 'claude_pm' && to === 'bryan')) return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'push is only for a write from claude_pm to bryan' }) }] };   // #674 N2
         const r = action === 'write' ? await teamWrite({ as, to, title, note, coins }) : action === 'done' ? await teamDone({ as, id, outcome })
           : action === 'task' ? await teamTask({ as, owner, title, note, coins, due_hours }) : action === 'claim' ? await teamClaim({ as, id }) : action === 'result' ? await teamResult({ as, id, result, state })
           : await teamList({ as, everyone: action === 'all' });
+        if (push === true && r && r.ok) r.push = await pmFindingPush({ id: r.id, title: r.title, note: handoverClean(note, HANDOVER.note_max), coins: [...new Set((Array.isArray(coins) ? coins : []).map(c => String(c || '').toUpperCase().replace(/-USD$/, '')).filter(c => /^[A-Z0-9]{1,15}$/.test(c)))], severity: severity || 'watch' }).catch(e => ({ pushed: false, reason: e.message }));   // #674
         return { content: [{ type: 'text', text: JSON.stringify(r) }] };
       } catch (e) { return { content: [{ type: 'text', text: JSON.stringify({ ok: false, error: e.message }) }] }; }
     }
@@ -32110,6 +32118,38 @@ async function teamWrite({ as, to, title, note, coins } = {}, opts = {}) {   // 
   const [r] = await db.execute("INSERT INTO pm_handovers (ts, created_by, to_role, title, note, coins, status, kind, owner, state) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)",
     [Math.floor(Date.now() / 1000), w, t2, ti, n, cs.join(','), task ? 'task' : 'note', task ? t2 : null, task ? 'open' : null]);
   return { ok: true, id: Number(r.insertId), from: w, to: t2, title: ti, ...(task ? { kind: 'task', owner: t2 } : {}) };
+}
+// #674 desk #68 (Bryan 18 Oct: "Send me push notifications in my dashboard when you find something substantial"; Fable 19 Oct N1-N6).
+// The PM thread (claude_pm only - never the in-app PM agent, N2) writes a team note to bryan with push: true; it goes out through
+// sendTelegram, so the phone push, the Notifications feed, Bryan's phone settings and the family picks all apply (N1: no second
+// quiet-hours system). New: category 'pm' + family 'pmfind', and at most one push per coin per 4 h and 12 a day (in memory - a
+// restart forgets it). Severity 'act' wakes the phone in quiet hours only when the SERVER finds one of the three named events in
+// the text (N3). The text is display only - it is never handed to a model (N5). The useful / noise buttons (N4) are a later batch.
+const PM_PUSH = { per_coin_ms: 4 * 3600000, per_day: 12, body_max: 600,
+  act_re: [/\bloop\b[^\n]{0,50}\b(armed|re-armed|sold|bought back)\b|\bbuy-?back\b[^\n]{0,30}\b(filled|done|bought)\b/i,
+    /\bdaily close\b[^\n]{0,60}\b(broke|broken|below|lost)\b|\b(broke|lost|closed below)\b[^\n]{0,40}\bdaily\b/i,
+    /\b(trigger|entry)\b[^\n]{0,30}\b(fired|hit|filled)\b/i] };
+const _pmPushSeen = new Map();   // coin (or '-') -> last push ms
+let _pmPushDay = { day: '', n: 0 };
+function pmPushAct(severity, text) { return severity === 'act' && PM_PUSH.act_re.some(re => re.test(String(text || ''))); }
+function pmPushCheck(coins, nowMs = Date.now()) {   // -> null = allowed; otherwise why not
+  const day = new Date(nowMs).toLocaleDateString('en-CA', { timeZone: 'Europe/London' });
+  if (_pmPushDay.day !== day) _pmPushDay = { day, n: 0 };
+  if (_pmPushDay.n >= PM_PUSH.per_day) return PM_PUSH.per_day + ' PM pushes already today';
+  const keys = coins && coins.length ? coins : ['-'];
+  const hot = keys.find(k => nowMs - (_pmPushSeen.get(k) || 0) < PM_PUSH.per_coin_ms);
+  return hot ? (hot === '-' ? 'a coin-less PM push' : hot) + ' was pushed less than 4 h ago' : null;
+}
+async function pmFindingPush({ id, title, note, coins, severity } = {}, nowMs = Date.now()) {
+  const cs = Array.isArray(coins) ? coins : [];
+  const why = pmPushCheck(cs, nowMs);
+  if (why) return { pushed: false, reason: why + ' - the note is saved' };
+  const act = pmPushAct(severity, String(title || '') + '\n' + String(note || ''));
+  const body = String(note || '').slice(0, PM_PUSH.body_max);
+  _pmPushDay.n++; for (const k of (cs.length ? cs : ['-'])) _pmPushSeen.set(k, nowMs);
+  if (_pmPushSeen.size > 300) _pmPushSeen.delete(_pmPushSeen.keys().next().value);
+  await sendTelegram((act ? '🚨' : '🔎') + ' PM finding: ' + escTg(String(title || '').slice(0, 100)) + '\n' + escTg(body) + '\n<i>From the PM thread (team note ' + id + ')' + (severity === 'act' && !act ? ' - marked act, but not one of the three wake events, so quiet hours apply' : '') + '</i>');
+  return { pushed: true, wakes_in_quiet_hours: act };
 }
 async function teamTask({ as, owner, title, note, coins, due_hours } = {}) {   // #575 a Claude thread sets a task for a counterpart
   const w = String(as || ''), o = String(owner || '');
