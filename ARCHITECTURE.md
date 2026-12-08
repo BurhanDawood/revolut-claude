@@ -212,6 +212,13 @@ The **trade detector** (`previousBalances`, the 5-min loop, its full-exit check 
 ### 2.8 Reconciliation (#55)
 Nightly at 3 AM: compares Revolut `/balances` (available) + Kraken balances against non-legacy tranche sums per `symbol,exchange`. Tolerance 0.5%; skips untracked/dust; tags `system > available` as possible open-order (a resting limit reserves coin). Telegram only on *new* drift. This institutionalised the manual ground-truth check that originally caught the #47 phantom-tranche bug.
 
+### 2.8j The traded universe (#677, desk #66 phase 1)
+
+- `universeBuild` (cached 30 min): every coin with a buy or sell in `trading_journal` - trades, first/last date, bought/sold USD, held USD, state held (>= $10) / dust / exited, listed on Revolut X, `hers` (USDC and the current family coin: shown, never proposed), exclusion, last exit price and the move since.
+- `universeScreen`: listed, not excluded coins with bz1 (scored among his coins + the universe, cached 6 h), 7/30-day moves from fresh stored daily closes, and flags `buy_zone` (bz1 >= 70) / `ran_since_exit` (30%+ above his last sale, not while held). 40 rows max.
+- Tool `manage_universe` (list / screen / exclude / include). Exclusions sit in `system_config.universe_exclude`; only claude_pm changes them, on Bryan's word, and each change sends one Telegram line. The PM agent's 4-hourly watch gets the top 10 flags (`traded_universe`).
+- Not yet (phase 2): daily candles for exited coins with no stored history (a burst of backfills would share the venue rate limit with real orders) and feed mentions.
+
 ### 2.8i Head-to-head, flow-adjusted (#676, desk #70 phase 2)
 
 - `meqFlows` reads the journal's own actions by London day (Fable H4): deposit = in; card `payment` with one of HIS coins = out (paying with hers moves nothing of his); a buy of a coin that was hers that day = out, a sale of one = in; `her_coin_usdc` rows and transfers are internal.
@@ -506,6 +513,7 @@ The **`dev_log`** and the spec desk are the live boards. Open after the 13 Oct s
 
 | Batch | Date | What changed |
 | --- | --- | --- |
+| #677 | 2026-12-08 | The traded universe (§2.8j, desk #66 phase 1): every coin he has traded stays in view, with a screen (bz1, moves, ran-since-exit flags), manage_universe, and the top flags in the PM agent's watch. Display only. |
 | #676 | 2026-12-08 | vs_bryan is now time-weighted: deposits, card payments and money moved to or from her coins are taken out (§2.8i, desk #70 phase 2). Records only. |
 | #675 | 2026-12-08 | Bryan's book recorded per coin each day (§2.8h, desk #70 phase 1) and an unadjusted vs_bryan block in the agent scorecard. Records only. |
 | #674 | 2026-12-08 | PM findings reach the phone (§2.8g, desk #68 part 1): team_notes push from the PM thread, category "PM findings", 1 per coin per 4 h. Useful/noise marks later. |
