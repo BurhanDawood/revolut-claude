@@ -212,6 +212,11 @@ The **trade detector** (`previousBalances`, the 5-min loop, its full-exit check 
 ### 2.8 Reconciliation (#55)
 Nightly at 3 AM: compares Revolut `/balances` (available) + Kraken balances against non-legacy tranche sums per `symbol,exchange`. Tolerance 0.5%; skips untracked/dust; tags `system > available` as possible open-order (a resting limit reserves coin). Telegram only on *new* drift. This institutionalised the manual ground-truth check that originally caught the #47 phantom-tranche bug.
 
+### 2.8i Head-to-head, flow-adjusted (#676, desk #70 phase 2)
+
+- `meqFlows` reads the journal's own actions by London day (Fable H4): deposit = in; card `payment` with one of HIS coins = out (paying with hers moves nothing of his); a buy of a coin that was hers that day = out, a sale of one = in; `her_coin_usdc` rows and transfers are internal.
+- `meqTwr` chains daily returns with each day's flows at its close; `vs_bryan` now gives `bryan_twr_pct`, vs BTC, the adjusted worst drop, flows in/out, `paper_minus_bryan_pts` and a one-line verdict (marked too short under 30 days). Fees are in the fill prices. Still to come: per-trade scoring with system sells in their own column (H5), the dashboard card and the Sunday review.
+
 ### 2.8h Bryan's book per coin, day by day (#675, desk #70 phase 1)
 
 - `manual_equity_daily` (d, symbol, venue rx|kraken|tangem|ref, qty, px, usd): `meqSnapshot` at :55 every hour (and 6 min after boot) replaces today's rows, so the last write is the day's close. Every balance is stored, his wife's included; the BTC price rides along as a `ref` row.
@@ -501,6 +506,7 @@ The **`dev_log`** and the spec desk are the live boards. Open after the 13 Oct s
 
 | Batch | Date | What changed |
 | --- | --- | --- |
+| #676 | 2026-12-08 | vs_bryan is now time-weighted: deposits, card payments and money moved to or from her coins are taken out (§2.8i, desk #70 phase 2). Records only. |
 | #675 | 2026-12-08 | Bryan's book recorded per coin each day (§2.8h, desk #70 phase 1) and an unadjusted vs_bryan block in the agent scorecard. Records only. |
 | #674 | 2026-12-08 | PM findings reach the phone (§2.8g, desk #68 part 1): team_notes push from the PM thread, category "PM findings", 1 per coin per 4 h. Useful/noise marks later. |
 | #673 | 2026-12-08 | Paper trader (§2.8f): starter buys need a bounce on the closed hourly candles (desk #73); the agent can move the stop on a held position without trading (desk #67). Paper only. |

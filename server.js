@@ -24374,6 +24374,29 @@ function meqDays(rows, fc, extra) {
   }
   return [...by.values()].sort((a, b) => (a.d < b.d ? -1 : 1));
 }
+// #676 desk #70 phase 2 (Fable H4): money in and out of HIS book by London day, from the journal's own classification. In: a deposit;
+// a sale of a coin that was hers that day (her_coin_usdc rows are hers to hers and skipped). Out: a card payment with one of HIS coins
+// (paying with hers moves nothing of his); a buy of a coin that was hers that day (his cash topping her up). Transfers are internal.
+// rows: [{ day, symbol, action, value_usd, tool_key }] -> Map day -> net inflow USD
+function meqFlows(rows, fc, extra) {
+  const out = new Map(), add = (d, v) => out.set(d, (out.get(d) || 0) + v);
+  for (const r of rows) {
+    const d = String(r.day), sym = String(r.symbol || '').toUpperCase().replace(/-USD$/, ''), v = Number(r.value_usd), a = String(r.action || '').toLowerCase();
+    if (!(v > 0) || String(r.tool_key || '') === 'her_coin_usdc') continue;
+    const his = meqHis(sym, d, fc, extra);
+    if (a === 'deposit') { if (his) add(d, v); }
+    else if (a === 'payment') { if (his) add(d, -v); }
+    else if (a === 'buy' && !his) add(d, -v);
+    else if (a === 'sell' && !his) add(d, v);
+  }
+  return out;
+}
+// days [{d, usd}] + flows -> time-weighted return % (a day's flows are counted at its close: r = (V - F) / V_prev - 1)
+function meqTwr(days, flows) {
+  let g = 1;
+  for (let i = 1; i < days.length; i++) { const p = days[i - 1].usd; if (!(p > 0)) continue; g *= (days[i].usd - (flows.get(days[i].d) || 0)) / p; }
+  return (g - 1) * 100;
+}
 async function manualVsBryan(winStartMs, nowMs = Date.now()) {   // the vs_bryan block of the agent scorecard (H2: inside it, same window)
   await meqTable();
   const from = new Date(winStartMs).toLocaleDateString('en-CA', { timeZone: 'Europe/London' });
@@ -24389,9 +24412,19 @@ async function manualVsBryan(winStartMs, nowMs = Date.now()) {   // the vs_bryan
   let peak = a.usd, dd = 0; for (const g of days) { if (g.usd > peak) peak = g.usd; dd = Math.max(dd, (peak - g.usd) / peak * 100); }
   const [pe] = await db.execute("SELECT DATE_FORMAT(d, '%Y-%m-%d') AS d, equity_usd FROM agent_equity_daily WHERE d >= ? AND d <= ? ORDER BY d", [a.d, z.d]).catch(() => [[]]);
   const p0 = pe.find(r => r.d === a.d), p1 = pe.find(r => r.d === z.d);
+  const [jr] = await db.execute("SELECT DATE_FORMAT(CONVERT_TZ(created_at, @@session.time_zone, 'Europe/London'), '%Y-%m-%d') AS day, UNIX_TIMESTAMP(created_at) AS ts, symbol, action, value_usd, tool_key FROM trading_journal WHERE created_at >= DATE_SUB(?, INTERVAL 1 DAY) AND action IN ('deposit', 'payment', 'buy', 'sell')", [a.d]).catch(() => [[]]);
+  const ldn = s => new Date(Number(s) * 1000).toLocaleDateString('en-CA', { timeZone: 'Europe/London' });   // CONVERT_TZ is NULL without the zone tables: fall back to the timestamp
+  const flows = meqFlows(jr.map(r => ({ ...r, day: r.day || ldn(r.ts) })).filter(r => r.day > a.d && r.day <= z.d), fc, extra);
+  let flowsIn = 0, flowsOut = 0; for (const v of flows.values()) { if (v > 0) flowsIn += v; else flowsOut -= v; }
+  const twr = meqTwr(days, flows);
+  // #676 worst drop on the flow-adjusted line, so a card payment is not a drawdown
+  let acc = 1, pk = 1, ddA = 0; for (let i = 1; i < days.length; i++) { const p = days[i - 1].usd; if (p > 0) acc *= (days[i].usd - (flows.get(days[i].d) || 0)) / p; if (acc > pk) pk = acc; ddA = Math.max(ddA, (pk - acc) / pk * 100); }
   const bryan = (z.usd / a.usd - 1) * 100, btc = a.btc > 0 && z.btc > 0 ? (z.btc / a.btc - 1) * 100 : null;
   const paper = p0 && p1 && Number(p0.equity_usd) > 0 ? (Number(p1.equity_usd) / Number(p0.equity_usd) - 1) * 100 : null;
-  return { ...base, from: a.d, to: z.d, bryan_change_pct_unadjusted: f2(bryan), btc_pct: f2(btc), bryan_vs_btc_pts_unadjusted: btc == null ? null : f2(bryan - btc),
+  return { ...base, flows_adjusted: true, note: 'Time-weighted (#676): deposits, card payments with his coins and his cash moved to or from her coins are taken out, so they are neither gains nor losses. Recorded per coin from ' + days[0].d + '. Fees are in the prices paid. Advisory only - nothing here decides real money (H1).',
+    from: a.d, to: z.d, bryan_twr_pct: f2(twr), bryan_vs_btc_pts: btc == null ? null : f2(twr - btc), bryan_worst_drop_pct_adjusted: f2(ddA), flows_in_usd: f2(flowsIn), flows_out_usd: f2(flowsOut),
+    paper_minus_bryan_pts: paper == null ? null : f2(paper - twr), verdict: paper == null ? 'no paper figure for these days' : (paper > twr ? 'the paper trader is ahead by ' : 'Bryan is ahead by ') + Math.abs(paper - twr).toFixed(2) + ' pts over ' + (days.length - 1) + ' day' + (days.length === 2 ? '' : 's') + (days.length - 1 < 30 ? ' (too short to judge - the hand-off test needs 30+)' : ''),
+    bryan_change_pct_unadjusted: f2(bryan), btc_pct: f2(btc), bryan_vs_btc_pts_unadjusted: btc == null ? null : f2(bryan - btc),
     bryan_worst_drop_pct: f2(dd), paper_change_pct_same_days: f2(paper), paper_minus_bryan_pts_unadjusted: paper == null ? null : f2(paper - bryan) };
 }
 cron.schedule('55 * * * *', () => { meqSnapshot().catch(e => console.error('[meq] #675 snapshot failed:', e.message)); }, { timezone: 'Europe/London' });
