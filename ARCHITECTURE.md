@@ -212,6 +212,12 @@ The **trade detector** (`previousBalances`, the 5-min loop, its full-exit check 
 ### 2.8 Reconciliation (#55)
 Nightly at 3 AM: compares Revolut `/balances` (available) + Kraken balances against non-legacy tranche sums per `symbol,exchange`. Tolerance 0.5%; skips untracked/dust; tags `system > available` as possible open-order (a resting limit reserves coin). Telegram only on *new* drift. This institutionalised the manual ground-truth check that originally caught the #47 phantom-tranche bug.
 
+### 2.8h Bryan's book per coin, day by day (#675, desk #70 phase 1)
+
+- `manual_equity_daily` (d, symbol, venue rx|kraken|tangem|ref, qty, px, usd): `meqSnapshot` at :55 every hour (and 6 min after boot) replaces today's rows, so the last write is the day's close. Every balance is stored, his wife's included; the BTC price rides along as a `ref` row.
+- Whose it is is decided on read (`meqHis`): USDC, the family coin for the days it was hers (`familyCfg` current + past) and `system_config.meq_exclude` are not his (Fable H3).
+- `agentScorecard().vs_bryan` (`manualVsBryan`): his change, BTC, his worst drop and the paper trader over the same recorded days. UNADJUSTED - deposits, withdrawals and card payments are not yet taken out (phase 2, H4), and it says so. Advisory only (H1).
+
 ### 2.8g PM findings pushed to the phone (#674, desk #68)
 
 - `team_notes` write with `push: true` (claude_pm -> bryan only; the in-app PM agent cannot push) saves the note as before, then `pmFindingPush` sends `🔎 PM finding: <title>` through `sendTelegram`, so the phone push, the Notifications feed, phone settings and family picks all apply. New phone category `pm` ("PM findings", default on, vibrate, no sound) and alert family `pmfind` (default keep). Categories added after app-v10 use the shared sound channels (`APP_PUSH_CH3_CATS`).
@@ -495,6 +501,7 @@ The **`dev_log`** and the spec desk are the live boards. Open after the 13 Oct s
 
 | Batch | Date | What changed |
 | --- | --- | --- |
+| #675 | 2026-12-08 | Bryan's book recorded per coin each day (§2.8h, desk #70 phase 1) and an unadjusted vs_bryan block in the agent scorecard. Records only. |
 | #674 | 2026-12-08 | PM findings reach the phone (§2.8g, desk #68 part 1): team_notes push from the PM thread, category "PM findings", 1 per coin per 4 h. Useful/noise marks later. |
 | #673 | 2026-12-08 | Paper trader (§2.8f): starter buys need a bounce on the closed hourly candles (desk #73); the agent can move the stop on a held position without trading (desk #67). Paper only. |
 | #672 | 2026-12-08 | UNI burn tracker (PM note 170, §2.8e): daily DefiLlama holders revenue (total + Robinhood Chain) / UNI close = UNI burned; 3-day average vs 50,000 a day in macro context and the PM agent watch; note + Telegram only on a crossing. Records only. |

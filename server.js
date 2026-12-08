@@ -24314,6 +24314,89 @@ async function levView() {
 }
 cron.schedule('50 * * * *', () => { levSnapshot().catch(e => console.error('[regime] #671 snapshot failed:', e.message)); });
 setTimeout(() => { levSnapshot().catch(e => console.error('[regime] #671 boot snapshot failed:', e.message)); }, 3 * 60 * 1000);
+
+// #675 desk #70 phase 1 (Bryan 18 Oct: the paper trader must beat him before it steers; Fable H1-H7). Bryan's book, PER COIN, once an
+// hour into today's London-day rows, so the last write of the day is its close (H7: idempotent - today's rows are replaced, never
+// added to). EVERY balance is stored, his wife's too; whose it is is decided when it is READ (H3): USDC, the family coin for the days
+// it was hers (familyCfg current + past) and any coin in system_config 'meq_exclude' are left out of his figure - never a fixed HIGH.
+// Records only: nothing trades, sizes or alerts from it, and it never touches the paper agent's live switch (H1). Phase 2 takes out
+// deposits, withdrawals and card payments (H4), scores his trades and puts it on the dashboard; until then the figure is UNADJUSTED.
+const MEQ = { keep_days: 800 };
+let _meqTable = null;
+function meqTable() {
+  if (!_meqTable) _meqTable = db.execute('CREATE TABLE IF NOT EXISTS manual_equity_daily (d DATE NOT NULL, symbol VARCHAR(24) NOT NULL, venue VARCHAR(8) NOT NULL, qty DECIMAL(28,10) NOT NULL, px DECIMAL(24,10) NULL, usd DECIMAL(16,4) NOT NULL, at BIGINT NOT NULL, PRIMARY KEY (d, symbol, venue))').catch(e => { _meqTable = null; throw e; });
+  return _meqTable;
+}
+async function meqSnapshot(nowMs = Date.now()) {
+  await meqTable();
+  const d = new Date(nowMs).toLocaleDateString('en-CA', { timeZone: 'Europe/London' });
+  const balances = await revolutBalancesCached(60000);
+  const tr = await revolutRequest('GET', '/tickers');
+  const tickers = Array.isArray(tr) ? tr : ((tr && tr.data) || []), px = {};
+  for (const t of tickers) { if (!t.symbol) continue; const p = parseFloat(t.last_price || t.mid || t.ask || t.bid); if (p > 0) px[t.symbol.replace('/', '-')] = p; }
+  if (!Object.keys(px).length) throw new Error('tickers unreadable');
+  const rows = [], skipped = [];
+  for (const a of (balances || [])) {
+    const cur = String(a.currency || '').toUpperCase(), qty = (parseFloat(a.available) || 0) + (parseFloat(a.reserved) || 0);
+    if (!cur || !(qty > 0)) continue;
+    const p = PV_CASH_USD.includes(cur) ? 1 : (cur === 'EUR' || cur === 'GBP') ? (px[cur + '-USD'] || await pvFx(cur, nowMs)) : (px[cur + '-USD'] || _pvLastPx[cur + '-USD']);
+    if (p > 0) rows.push([cur, 'rx', qty, p]); else skipped.push(cur);
+  }
+  const kOk = !!_pvKraken.ok;
+  if (kOk) {
+    for (const c of _pvKraken.coins) { const p = _pvLastPx['K:' + c.std] || c.px; if (c.qty > 0 && p > 0) rows.push([String(c.std).toUpperCase(), 'kraken', c.qty, p]); }
+    if (_pvKraken.cash > 0) rows.push(['USD', 'kraken', _pvKraken.cash, 1]);
+  }
+  if (_pvTangem.qty > 0) { const p = px['XRP-USD'] || _pvLastPx['XRP-USD']; if (p > 0) rows.push(['XRP', 'tangem', _pvTangem.qty, p]); }
+  const btc = px['BTC-USD'] || _pvLastPx['BTC-USD']; if (btc > 0) rows.push(['BTC', 'ref', 0, btc]);   // BTC's price that day, the yardstick (qty 0)
+  if (!rows.some(r => r[1] === 'rx')) throw new Error('no Revolut balances read - today\'s rows kept as they were');
+  // a coin sold today must not keep its earlier row; Kraken's rows are kept as they were when Kraken could not be read this hour
+  await db.execute("DELETE FROM manual_equity_daily WHERE d = ? AND venue IN ('rx', 'tangem', 'ref'" + (kOk ? ", 'kraken'" : '') + ')', [d]);
+  for (const [s, v, q, p] of rows) await db.execute('INSERT INTO manual_equity_daily (d, symbol, venue, qty, px, usd, at) VALUES (?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE qty = VALUES(qty), px = VALUES(px), usd = VALUES(usd), at = VALUES(at)',
+    [d, s, v, Number(q).toFixed(10), Number(p).toPrecision(12), (q * p).toFixed(4), nowMs]);
+  return { d, rows: rows.length, kraken_read: kOk, skipped };
+}
+// Is this row his? -> false for USDC, her coin on the days it was hers, and the 'meq_exclude' list.
+function meqHis(sym, d, fc, extra) {
+  if (sym === 'USDC' || extra.includes(sym)) return false;
+  if (fc && fc.coin === sym && (!fc.since || d >= fc.since)) return false;
+  for (const p of ((fc && fc.past) || [])) if (p.coin === sym && d >= p.since && d <= p.until) return false;
+  return true;
+}
+// rows [{d, symbol, venue, usd, px}] -> [{d, usd (his), btc}] by day
+function meqDays(rows, fc, extra) {
+  const by = new Map();
+  for (const r of rows) {
+    const d = String(r.d), g = by.get(d) || { d, usd: 0, btc: null };
+    if (r.venue === 'ref') { if (r.symbol === 'BTC') g.btc = Number(r.px); }
+    else if (meqHis(String(r.symbol), d, fc, extra)) g.usd += Number(r.usd) || 0;
+    by.set(d, g);
+  }
+  return [...by.values()].sort((a, b) => (a.d < b.d ? -1 : 1));
+}
+async function manualVsBryan(winStartMs, nowMs = Date.now()) {   // the vs_bryan block of the agent scorecard (H2: inside it, same window)
+  await meqTable();
+  const from = new Date(winStartMs).toLocaleDateString('en-CA', { timeZone: 'Europe/London' });
+  const [rows] = await db.execute("SELECT DATE_FORMAT(d, '%Y-%m-%d') AS d, symbol, venue, usd, px FROM manual_equity_daily WHERE d >= ? ORDER BY d", [from]);
+  let extra = []; try { const [x] = await db.execute("SELECT config_value FROM system_config WHERE config_key = 'meq_exclude'"); const v = x.length ? JSON.parse(x[0].config_value) : []; if (Array.isArray(v)) extra = v.map(s => String(s).toUpperCase()).filter(s => /^[A-Z0-9]{1,15}$/.test(s)); } catch (e) { extra = []; }
+  const fc = await familyCfg().catch(() => null);
+  const days = meqDays(rows, fc, extra).filter(g => g.usd > 0);
+  const f2 = x => (x == null || !isFinite(x) ? null : Math.round(x * 100) / 100);
+  const base = { recording_since: days.length ? days[0].d : null, days_recorded: days.length, excluded: ['USDC', ...(fc && fc.coin ? [fc.coin + ' (hers since ' + (fc.since || '?') + ')'] : []), ...extra],
+    flows_adjusted: false, note: 'Phase 1 (#675): his book is recorded per coin each day from ' + (days.length ? days[0].d : 'tonight') + '. Not yet adjusted for deposits, withdrawals and card payments (phase 2): a deposit shows as a gain and a card payment as a loss, so this is not yet a fair score. Advisory only - nothing here decides real money (H1).' };
+  if (days.length < 2) return base;
+  const a = days[0], z = days[days.length - 1];
+  let peak = a.usd, dd = 0; for (const g of days) { if (g.usd > peak) peak = g.usd; dd = Math.max(dd, (peak - g.usd) / peak * 100); }
+  const [pe] = await db.execute("SELECT DATE_FORMAT(d, '%Y-%m-%d') AS d, equity_usd FROM agent_equity_daily WHERE d >= ? AND d <= ? ORDER BY d", [a.d, z.d]).catch(() => [[]]);
+  const p0 = pe.find(r => r.d === a.d), p1 = pe.find(r => r.d === z.d);
+  const bryan = (z.usd / a.usd - 1) * 100, btc = a.btc > 0 && z.btc > 0 ? (z.btc / a.btc - 1) * 100 : null;
+  const paper = p0 && p1 && Number(p0.equity_usd) > 0 ? (Number(p1.equity_usd) / Number(p0.equity_usd) - 1) * 100 : null;
+  return { ...base, from: a.d, to: z.d, bryan_change_pct_unadjusted: f2(bryan), btc_pct: f2(btc), bryan_vs_btc_pts_unadjusted: btc == null ? null : f2(bryan - btc),
+    bryan_worst_drop_pct: f2(dd), paper_change_pct_same_days: f2(paper), paper_minus_bryan_pts_unadjusted: paper == null ? null : f2(paper - bryan) };
+}
+cron.schedule('55 * * * *', () => { meqSnapshot().catch(e => console.error('[meq] #675 snapshot failed:', e.message)); }, { timezone: 'Europe/London' });
+setTimeout(() => { meqSnapshot().catch(e => console.error('[meq] #675 boot snapshot failed:', e.message)); }, 6 * 60 * 1000);
+cron.schedule('45 3 * * 0', () => { db.execute('DELETE FROM manual_equity_daily WHERE d < DATE_SUB(CURDATE(), INTERVAL ? DAY)', [MEQ.keep_days]).catch(() => {}); }, { timezone: 'Europe/London' });
 cron.schedule('35 3 * * 0', () => { db.execute('DELETE FROM market_regime WHERE t < ?', [Date.now() - LEV.keep_days * 86400000]).catch(() => {}); }, { timezone: 'Europe/London' });
 
 // #672 UNI BURN TRACKER (PM note 170, Bryan 13 Oct 22:35 approved; built 8 Dec). UNI's fee switch sends a share of Uniswap's fees to buy
@@ -32278,6 +32361,7 @@ async function agentScorecard() {
     trades, by_source: bySrc, by_settings_version: Object.values(vers).map(v => ({ settings_ver: v.settings_ver, trades: v.trades, avg_return_pct: f1(v.sum / v.trades) })),
     routing,
     team_cost_today: await teamSpendToday().then(async (t) => ({ total: t.total, parts: t.parts, cap: (await teamCfg()).daily_cap_usd })).catch(() => null),   // #577 desk #52 D2
+    vs_bryan: await manualVsBryan(winStart).catch(e => ({ error: e.message })),   // #675 desk #70 phase 1 (records only, unadjusted)
     bar, met, of: bar.length, ready: met === bar.length,
     rule: 'Go-live bar (Bryan 1 Oct, amended 2 Oct): from the clock start (when 549 ships) to now - at least ' + AGENT_BAR.days + ' days AND ' + AGENT_BAR.min_closed + '+ closed trades, whichever takes longer; beats cash and BTC over that period after model costs; worst drop under ' + AGENT_BAR.max_dd_pct + '%. Meeting it changes nothing by itself: the PM proposes, Bryan decides, Fable reviews the live switch. Settings changed inside the window (changes_in_window: by the PM agent, or Bryan undoing one) do not restart the clock.'
   };
