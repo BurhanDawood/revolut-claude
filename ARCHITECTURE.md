@@ -212,6 +212,10 @@ The **trade detector** (`previousBalances`, the 5-min loop, its full-exit check 
 ### 2.8 Reconciliation (#55)
 Nightly at 3 AM: compares Revolut `/balances` (available) + Kraken balances against non-legacy tranche sums per `symbol,exchange`. Tolerance 0.5%; skips untracked/dust; tags `system > available` as possible open-order (a resting limit reserves coin). Telegram only on *new* drift. This institutionalised the manual ground-truth check that originally caught the #47 phantom-tranche bug.
 
+### 2.8e UNI burn tracker (#672)
+
+PM note 170. Daily at 06:40 London (`unibRefresh`): DefiLlama's Uniswap `dailyHoldersRevenue` (the fee share that buys back and burns UNI; free, no key), total and the Robinhood Chain part, for the last 120 closed UTC days, into `uni_burn_daily`; UNI burned = that USD / UNI's daily close from Revolut X candles (an estimate). `unibView()` gives the 3-day average against the 50,000 UNI/day line; a crossing (either way) sends one Telegram line and a team note to all (`system_config.unib_above`). Shown in `macroSnapshot().uni_burn` and the PM agent watch. Records only.
+
 ### 2.8d Leverage-reset signal (#671)
 
 PM note 163's checklist, stored hourly at :50 in `market_regime` (`levSnapshot`): Fear & Greed (alternative.me), and funding + open interest from Hyperliquid's public `metaAndAssetCtxs` (BTC funding, OI-weighted funding of all perps, median funding of the 30 biggest alts, BTC / ETH / alt OI in USD, alt-to-BTC OI ratio). `levJudge`: reset = 2 of 3 of (alt/BTC OI ratio down 15%+ over 7 days; OI-weighted funding below 0; F&G 25 or lower). A crossing of the 2-of-3 line (either way) sends one Telegram line and a team note to all (`system_config.lev_reset_state`). Shown in `macroSnapshot().leverage` (paper trader input, get_portfolio_summary / context tools) and the PM agent watch (`market_regime`). Hyperliquid is one venue (Binance / Bybit refuse US-hosted servers), so it reads positioning, not the whole market. Records only; kept 400 days.
@@ -480,6 +484,7 @@ The **`dev_log`** and the spec desk are the live boards. Open after the 13 Oct s
 
 | Batch | Date | What changed |
 | --- | --- | --- |
+| #672 | 2026-12-08 | UNI burn tracker (PM note 170, §2.8e): daily DefiLlama holders revenue (total + Robinhood Chain) / UNI close = UNI burned; 3-day average vs 50,000 a day in macro context and the PM agent watch; note + Telegram only on a crossing. Records only. |
 | #671 | 2026-12-08 | Leverage-reset signal (PM note 163, §2.8d): hourly Fear & Greed + Hyperliquid funding / open interest in `market_regime`; 2-of-3 reset judgement in macro context and the PM agent watch; Telegram + team note only on a crossing. Records only. |
 | #670 | 2026-12-08 | Records fixes (§2.8c): Gemini search fees in /spend; PM note tap-through writes a hand-over (PM note 157); her-coin rotations never scored as regret (PM note 166). |
 | #669 | 2026-12-08 | PM task 655: Sensei's Morning Forecast feed (source 9) read hourly (`auto_fetch`, `rssAutoFetchTick`); `macro_news` (title + summary line, last 26 h) in the paper trader's input and the PM agent's watch; RSS text entity-decoded. Records only. |
