@@ -212,6 +212,12 @@ The **trade detector** (`previousBalances`, the 5-min loop, its full-exit check 
 ### 2.8 Reconciliation (#55)
 Nightly at 3 AM: compares Revolut `/balances` (available) + Kraken balances against non-legacy tranche sums per `symbol,exchange`. Tolerance 0.5%; skips untracked/dust; tags `system > available` as possible open-order (a resting limit reserves coin). Telegram only on *new* drift. This institutionalised the manual ground-truth check that originally caught the #47 phantom-tranche bug.
 
+### 2.8c Small records fixes (#670)
+
+- `/spend` counts Gemini grounded searches (`aiGeminiUsage` adds `webSearchQueries` to the usage the ledger reads; `aiSpendUsd` prices a Gemini search at $0.014, a Claude web search at $0.01). The two grounded call sites are the paper trader's research and the morning brief.
+- A PM agent note tapped through to the PM thread ("Ask the PM thread" in the app's PM Notes) writes a hand-over (`pmNoteHandover`, `POST /api/pm/notes {id, do: 'handover'}`, created_by `notes_tap`) from the stored note: text, kind, severity, Bryan's mark, the coin's live price; it records what he was reading, not a decision. 30 min reuse, 30 a day.
+- The PM agent never scores a rotation into or out of her coin as regret (prompt rule; PM note 166).
+
 ### 2.8b Venue-blind alarm (#667)
 
 Every `revolutRequest` reports whether Revolut X answered (`venueMark`): any HTTP answer under 500 counts as the venue being there; a 5xx, a timeout or no connection is a failure. When every call has failed for 10 min (`VENUE_BLIND.after_ms`), one Telegram line says so and what it means (no prices, stops and loops blind; nothing retried or repaired from Kraken prices); then one line an hour; then one "back" line that warns the next balance check may report gap trades. A 60 s timer (`venueBlindTick`) decides from `venueBlindStep` (pure). Read-only: the fail-closed behaviour while the venue is down is unchanged. Asked for by Fable after the 19-20 Oct 25 h outage (notes 312, 640).
@@ -470,6 +476,7 @@ The **`dev_log`** and the spec desk are the live boards. Open after the 13 Oct s
 
 | Batch | Date | What changed |
 | --- | --- | --- |
+| #670 | 2026-12-08 | Records fixes (§2.8c): Gemini search fees in /spend; PM note tap-through writes a hand-over (PM note 157); her-coin rotations never scored as regret (PM note 166). |
 | #669 | 2026-12-08 | PM task 655: Sensei's Morning Forecast feed (source 9) read hourly (`auto_fetch`, `rssAutoFetchTick`); `macro_news` (title + summary line, last 26 h) in the paper trader's input and the PM agent's watch; RSS text entity-decoded. Records only. |
 | #668 | 2026-12-08 | Paper trader input bundle (PM notes 725 / 740 / 775, desk #79 / #82 / #83): regime-gate facts from daily candles (stale-aware, top-up), scheduled runs skip the model when nothing is held and BTC is under its 50-day average, model-error streak in the input and on Telegram, research charged at metered cost and retried once when cut off (§3.3). Paper only. |
 | #667 | 2026-12-08 | Venue-blind alarm (Fable notes 312 / 640): Telegram when every Revolut X call has failed for 10 min, hourly while it lasts, once when it is back (§2.8b). Read-only. |
