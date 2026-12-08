@@ -212,6 +212,11 @@ The **trade detector** (`previousBalances`, the 5-min loop, its full-exit check 
 ### 2.8 Reconciliation (#55)
 Nightly at 3 AM: compares Revolut `/balances` (available) + Kraken balances against non-legacy tranche sums per `symbol,exchange`. Tolerance 0.5%; skips untracked/dust; tags `system > available` as possible open-order (a resting limit reserves coin). Telegram only on *new* drift. This institutionalised the manual ground-truth check that originally caught the #47 phantom-tranche bug.
 
+### 2.8k Daily closes for the traded universe (#678, desk #66 phase 2)
+
+- `universeFillTick` at :07/:27/:47: at most ONE universe coin (listed, not excluded, not hers) whose daily closes are missing or more than 2 days old gets them - at most 5 requests of 100 days, 2 s apart, closed days only, `INSERT IGNORE` into `price_daily_ohlc`. Skipped while a candle backfill runs; a 429 or error ends the run and the coin waits 12 h. Slow on purpose: candle requests share the venue's rate limit with real orders. The same drip keeps them fresh afterwards (about one request per coin every 2 days).
+- The screen's 7/30-day moves are now read by date (the close on or before that day, within 3 days), so a gap never compares with the wrong day.
+
 ### 2.8j The traded universe (#677, desk #66 phase 1)
 
 - `universeBuild` (cached 30 min): every coin with a buy or sell in `trading_journal` - trades, first/last date, bought/sold USD, held USD, state held (>= $10) / dust / exited, listed on Revolut X, `hers` (USDC and the current family coin: shown, never proposed), exclusion, last exit price and the move since.
@@ -513,6 +518,7 @@ The **`dev_log`** and the spec desk are the live boards. Open after the 13 Oct s
 
 | Batch | Date | What changed |
 | --- | --- | --- |
+| #678 | 2026-12-08 | Daily closes for traded coins that have none, one coin every 20 min (§2.8k, desk #66 phase 2); screen moves read by date. |
 | #677 | 2026-12-08 | The traded universe (§2.8j, desk #66 phase 1): every coin he has traded stays in view, with a screen (bz1, moves, ran-since-exit flags), manage_universe, and the top flags in the PM agent's watch. Display only. |
 | #676 | 2026-12-08 | vs_bryan is now time-weighted: deposits, card payments and money moved to or from her coins are taken out (§2.8i, desk #70 phase 2). Records only. |
 | #675 | 2026-12-08 | Bryan's book recorded per coin each day (§2.8h, desk #70 phase 1) and an unadjusted vs_bryan block in the agent scorecard. Records only. |

@@ -32222,7 +32222,7 @@ async function universeScreen(force = false) {
   const tick = await revolutTickerMap(60000).catch(() => ({})), fresh = d => d && (today - Date.parse(d + 'T00:00:00Z')) / 86400000 <= UNIV.fresh_days + 1;
   const out = rows.map(r => {
     const b = bars[r.coin] || [], last = b[b.length - 1], px = tick[r.coin] ? tick[r.coin].mid : null, ok = last && fresh(last.d);
-    const back = n => (ok && b.length > n && px ? Math.round((px / b[b.length - 1 - n].c - 1) * 1000) / 10 : null);
+    const back = n => { if (!ok || !px) return null; const want = new Date(today - n * 86400000).toISOString().slice(0, 10); let x = null; for (let i = b.length - 1; i >= 0; i--) if (b[i].d <= want) { x = b[i]; break; } return x && x.d >= new Date(today - (n + 3) * 86400000).toISOString().slice(0, 10) ? Math.round((px / x.c - 1) * 1000) / 10 : null; };   // #678 by date, so a gap in the history never compares with the wrong day
     const z = _univBz.latest && _univBz.latest[r.coin] && fresh(_univBz.latest[r.coin].d) ? _univBz.latest[r.coin] : null;
     const s = { coin: r.coin, state: r.state, held_usd: r.held_usd, hers: r.hers || undefined, bz: z ? z.score : null, d7: back(7), d30: back(30), since_exit_pct: r.since_exit_pct, last_exit: r.last_exit ? r.last_exit.at : null, trades: r.trades, history: ok ? undefined : 'no fresh daily closes' };
     s.flags = universeFlags({ ...r, bz: s.bz });
@@ -32231,6 +32231,52 @@ async function universeScreen(force = false) {
   return { as_of: new Date(today).toISOString(), coins: out.length, flagged: out.filter(s => s.flags.length).length, rows: out.slice(0, UNIV.screen_max),
     about: 'Every coin Bryan has traded that is on Revolut X and not excluded. Flags: buy_zone = bz1 >= ' + BZ.bands[0] + '; ran_since_exit = ' + UNIV.ran_pct + '%+ above his last sale (not while held). bz1 is ranked among his coins plus this universe. Her coins (hers) are shown, never proposed. Display only.' };
 }
+// #678 desk #66 phase 2: DAILY CLOSES FOR THE UNIVERSE, a slow drip. Every 20 min at most ONE coin (listed, not excluded, not hers)
+// whose stored daily closes are missing or older than 2 days gets them fetched: at most 5 requests (500 days), 2 s apart, closed days
+// only, INSERT IGNORE. Never while a candle backfill is running; a 429 ends the run. Slow on purpose: candle requests share Revolut X's
+// rate limit with real orders. A coin tried in the last 12 h waits; a 400/404 coin is left alone until the next restart.
+const UNIV_FILL = { every_min: 20, max_pages: 5, gap_ms: 2000, stale_days: 2, retry_ms: 12 * 3600000 };
+const _univFillTried = new Map(), _univFillUnlisted = new Set();
+let _univFillBusy = false;
+// pure: universe rows + last stored day per coin -> the one coin to fill now (missing first, then the stalest), or null
+function universeFillPick(rows, lastDay, todayStr, tried, unlisted, nowMs) {
+  const cut = new Date(Date.parse(todayStr + 'T00:00:00Z') - UNIV_FILL.stale_days * 86400000).toISOString().slice(0, 10);
+  const c = rows.filter(r => r.listed && !r.excluded && !r.hers && !unlisted.has(r.coin) && !(nowMs - (tried.get(r.coin) || 0) < UNIV_FILL.retry_ms))
+    .map(r => ({ coin: r.coin, last: lastDay[r.coin] || null })).filter(x => !x.last || x.last < cut)
+    .sort((a, b) => (a.last ? 1 : 0) - (b.last ? 1 : 0) || String(a.last || '').localeCompare(String(b.last || '')) || a.coin.localeCompare(b.coin));
+  return c.length ? c[0] : null;
+}
+async function universeFillTick(nowMs = Date.now()) {
+  if (_univFillBusy || _candlesJob) return { skipped: 'busy' };
+  _univFillBusy = true;
+  try {
+    const rows = await universeBuild();
+    const [ld] = await db.execute("SELECT symbol, DATE_FORMAT(MAX(day), '%Y-%m-%d') AS d FROM price_daily_ohlc GROUP BY symbol");
+    const lastDay = {}; for (const r of ld) { const c = coinSym(r.symbol); if (c && (!lastDay[c] || r.d > lastDay[c])) lastDay[c] = r.d; }
+    const today = new Date(nowMs).toISOString().slice(0, 10), pick = universeFillPick(rows, lastDay, today, _univFillTried, _univFillUnlisted, nowMs);
+    if (!pick) return { coin: null };
+    _univFillTried.set(pick.coin, nowMs);
+    const D = 86400000, end = Math.floor(nowMs / D) * D;
+    let since = pick.last ? Date.parse(pick.last + 'T00:00:00Z') + D : end - UNIV_FILL.max_pages * 100 * D, n = 0, pages = 0;
+    while (since < end && pages < UNIV_FILL.max_pages) {
+      const until = Math.min(end, since + 100 * D);
+      const qs = new URLSearchParams({ interval: '1440', since: String(since), until: String(until) });
+      let r; try { r = await revolutRequest('GET', '/candles/' + pick.coin + '-USD?' + qs.toString(), null, null, { withStatus: true }); } catch (e) { r = { status: 0, ok: false }; }
+      pages++;
+      if (r.status === 400 || r.status === 404) { _univFillUnlisted.add(pick.coin); break; }
+      if (!r.ok) break;   // 429 or an error: stop; the coin waits 12 h
+      const rows2 = [];
+      for (const k of ((r.body && Array.isArray(r.body.data)) ? r.body.data : [])) { const t = Number(k.start), o = parseFloat(k.open), h = parseFloat(k.high), l = parseFloat(k.low), c = parseFloat(k.close);
+        if (t > 0 && o > 0 && h > 0 && l > 0 && c > 0 && t + D <= nowMs) rows2.push([pick.coin + '-USD', new Date(t).toLocaleDateString('en-CA', { timeZone: 'Europe/London' }), o, h, l, c]); }   // closed days only
+      if (rows2.length) { const [ins] = await db.execute('INSERT IGNORE INTO price_daily_ohlc (symbol, day, open_px, high_px, low_px, close_px, source) VALUES ' + rows2.map(() => "(?, ?, ?, ?, ?, ?, 'venue')").join(', '), rows2.flat()); n += (ins && ins.affectedRows) || 0; }
+      since = until;
+      if (since < end && pages < UNIV_FILL.max_pages) await new Promise(res => setTimeout(res, UNIV_FILL.gap_ms));
+    }
+    if (n) _bzData.at = 0;   // the buy-zone data reloads with the new closes
+    return { coin: pick.coin, from: pick.last, pages, new_days: n };
+  } finally { _univFillBusy = false; }
+}
+cron.schedule('7,27,47 * * * *', () => { universeFillTick().then(r => { if (r && r.new_days) console.log('[universe] #678 ' + r.coin + ': ' + r.new_days + ' daily closes'); }).catch(e => console.error('[universe] #678 fill:', e.message)); });
 async function universeSetExclude(coin, on, reason, by) {
   const c = coinSym(coin); if (!c) return { ok: false, error: 'give the coin, e.g. QNT' };
   const ex = await universeExcludes();
