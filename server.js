@@ -10207,7 +10207,9 @@ async function agentGeminiResearch(coin, feedNotes) {
     const chunks = cand && cand.groundingMetadata && Array.isArray(cand.groundingMetadata.groundingChunks) ? cand.groundingMetadata.groundingChunks : [];
     const queries = cand && cand.groundingMetadata && Array.isArray(cand.groundingMetadata.webSearchQueries) ? cand.groundingMetadata.webSearchQueries : [];
     // #A2f (Fable 26 Sep 00:15) grounded = the model really searched (Gemini decides whether to use the offered tool), not "we offered search"
-    return { note, grounded: !!grounded && (chunks.length > 0 || queries.length > 0), search_offered: !!grounded, queries: queries.slice(0, 5).map(q => String(q).slice(0, 120)),
+    const um = (j && j.usageMetadata) || {}, tok = aiSpendUsd((j && j.modelVersion) || model, { in: Math.max(0, (Number(um.promptTokenCount) || 0) - (Number(um.cachedContentTokenCount) || 0)), out: (Number(um.candidatesTokenCount) || 0) + (Number(um.thoughtsTokenCount) || 0), cache_read: um.cachedContentTokenCount }).usd;
+    const usd = Number((tok + (grounded ? queries.length * AGENT_RESEARCH_PRICE.search_usd : 0)).toFixed(6));   // #668 what the call cost: its tokens (as the #657 ledger) + each search it ran
+    return { usd, note, grounded: !!grounded && (chunks.length > 0 || queries.length > 0), search_offered: !!grounded, queries: queries.slice(0, 5).map(q => String(q).slice(0, 120)),
       sources: chunks.map(c => c && c.web ? { title: String(c.web.title || '').slice(0, 120), uri: c.web.uri } : null).filter(Boolean).slice(0, 6) };
   };
   try { return await call(true); }
@@ -10240,11 +10242,86 @@ async function agentResearch(coin, mentions, cfg, costs) {
   } catch (e) { /* no cache */ }
   const feed = mentions.map(m => (m.source || '') + ': ' + (m.title || '') + ' ' + (m.lines || []).join(' ')).join(' | ').slice(0, 1500);
   let out;
-  try { out = await agentGeminiResearch(coin, feed); costs.research += out.grounded ? cfg.gemini_call_usd : cfg.gemini_plain_usd; costs.ok = (costs.ok || 0) + 1; if (!out.grounded) costs.ungrounded = (costs.ungrounded || 0) + 1; }   // #A2f the grounding price only when a search happened
+  try {
+    try { out = await agentGeminiResearch(coin, feed); }
+    catch (e1) {   // #668 desk #83 (the agent's request 442): a call cut off (aborted / timeout / 5xx overload) is tried once more, 3 s later
+      if (!agentResearchRetryable(e1)) throw e1;
+      console.log('[agent] #668 research ' + coin + ' retried after: ' + String(e1.message).slice(0, 80));
+      costs.retried = (costs.retried || 0) + 1; await agentSleep(3000);
+      out = await agentGeminiResearch(coin, feed);
+    }
+    costs.research += out.usd != null ? out.usd : out.grounded ? cfg.gemini_call_usd : cfg.gemini_plain_usd;   // #668 the metered cost (#725: the flat $0.035 a call charged the paper cash several times what the calls cost)
+    costs.ok = (costs.ok || 0) + 1; if (!out.grounded) costs.ungrounded = (costs.ungrounded || 0) + 1;
+  }   // #A2f the grounding price only when a search happened
   catch (e) { out = { error: String(e.message).slice(0, 160) }; costs.failed = (costs.failed || 0) + 1; costs.firstError = costs.firstError || (coin + ': ' + out.error); console.error('[agent] #A2b research ' + coin + ' failed: ' + out.error); }
   await db.execute('INSERT IGNORE INTO agent_research (symbol, pack, gemini_ok) VALUES (?, ?, ?)', [coin, JSON.stringify(out), out.error ? 0 : 1]).catch(() => {});
   return out;
 }
+// #668 (PM notes 725 / 740 / 775, desk #79 / #82 / #83; Bryan 8 Dec "Let's do 1 and 2"). Research price: a Gemini 3 grounded search is
+// $14 per 1,000 after 5,000 free a month (ai.google.dev pricing, Dec 2026) - charged at the full rate so the paper record never flatters.
+const AGENT_RESEARCH_PRICE = { search_usd: 0.014 };
+function agentResearchRetryable(e) { const m = String(e && e.message || ''); return /abort|timed? ?out|HTTP 5\d\d|overload|unavailable|ECONNRESET|socket hang up|fetch failed/i.test(m) && !/no JSON/.test(m); }   // (pure, tested)
+// THE REGIME GATE as server facts (the PM playbook's entry rule, v6/v7): BTC's last daily close above its prior 3-day high AND above its
+// 50-day average; a coin's last daily close above its prior 3-day high. A candle older than yesterday makes the row 'stale' - never a
+// pass or fail read from old data (PM note 740: ZRO, SYRUP, BAT were a day behind). The rule is the PM's; this only supplies the numbers.
+const AGENT_GATE = { ma_days: 50, prior_days: 3, topup_max: 15, btc_fetch_days: 70, coin_fetch_days: 10 };
+function agentGateRead(rows, yday, opts = {}) {   // rows: daily candles ascending [{ d, h, c }] (pure, tested)
+  if (!Array.isArray(rows) || !rows.length) return { status: 'no_data' };
+  const last = rows[rows.length - 1], prior = rows.slice(-1 - AGENT_GATE.prior_days, -1);
+  const out = { last_close: last.c, last_close_day: last.d };
+  out.prior3_high = prior.length === AGENT_GATE.prior_days ? Math.max(...prior.map(x => x.h)) : null;
+  out.above_prior3_high = out.prior3_high != null ? last.c > out.prior3_high : null;
+  if (opts.ma) {
+    const w = rows.slice(-AGENT_GATE.ma_days);
+    out.ma50 = w.length === AGENT_GATE.ma_days ? Number((w.reduce((s, x) => s + x.c, 0) / w.length).toPrecision(8)) : null;
+    out.above_ma50 = out.ma50 != null ? last.c > out.ma50 : null;
+    out.vs_ma50_pct = out.ma50 ? Number(((last.c / out.ma50 - 1) * 100).toFixed(1)) : null;
+  }
+  if (last.d < yday) { out.status = 'stale'; out.why = 'last daily candle is ' + last.d + ', yesterday was ' + yday; return out; }
+  const checks = [out.above_prior3_high].concat(opts.ma ? [out.above_ma50] : []);
+  if (checks.some(x => x == null)) { out.status = 'no_data'; out.why = 'not enough daily candles'; return out; }
+  out.status = checks.every(Boolean) ? 'pass' : 'fail';
+  out.why = 'close ' + last.c + (out.above_prior3_high ? ' above' : ' not above') + ' the prior 3-day high ' + out.prior3_high + (opts.ma ? '; ' + (out.above_ma50 ? 'above' : 'below') + ' the 50-day average ' + out.ma50 + ' (' + out.vs_ma50_pct + '%)' : '');
+  return out;
+}
+async function agentRegimeGate(scr, cfg) {   // BTC + every shortlisted / watched coin; tops up stale daily candles first (bounded)
+  const yday = new Date(Date.now() - 86400000).toLocaleDateString('en-CA', { timeZone: 'Europe/London' });
+  const coins = ['BTC'].concat((scr && scr.shortlist || []).map(r => r.coin).filter(c => c !== 'BTC'));
+  const load = async () => {
+    const [rows] = await db.execute("SELECT symbol, DATE_FORMAT(day, '%Y-%m-%d') AS d, high_px AS h, close_px AS c FROM price_daily_ohlc WHERE day >= DATE_SUB(CURDATE(), INTERVAL 80 DAY) AND symbol IN (" + coins.map(() => '?').join(',') + ') ORDER BY day', coins.map(c => c + '-USD'));
+    const m = {}; for (const r of rows) (m[String(r.symbol).replace(/-USD$/, '')] = m[String(r.symbol).replace(/-USD$/, '')] || []).push({ d: r.d, h: Number(r.h), c: Number(r.c) }); return m;
+  };
+  let m = await load(); const fetched = [], errors = [];
+  const need = coins.filter(c => !m[c] || m[c][m[c].length - 1].d < yday || (c === 'BTC' && m[c].length < AGENT_GATE.ma_days + 1)).slice(0, AGENT_GATE.topup_max);
+  for (const coin of need) {
+    try {
+      const days = coin === 'BTC' ? AGENT_GATE.btc_fetch_days : AGENT_GATE.coin_fetch_days;
+      const k = await agentCandles(coin, 1440, Date.now() - days * 86400000, Date.now(), (cfg && cfg.candle_pace_ms) || 350);
+      const rows = k.filter(x => x.t + 86400000 <= Date.now()).map(x => [coin + '-USD', new Date(x.t).toLocaleDateString('en-CA', { timeZone: 'Europe/London' }), x.o, x.h, x.l, x.c]);
+      if (rows.length) await db.execute('INSERT IGNORE INTO price_daily_ohlc (symbol, day, open_px, high_px, low_px, close_px, source) VALUES ' + rows.map(() => "(?, ?, ?, ?, ?, ?, 'venue')").join(', '), rows.flat());
+      fetched.push(coin);
+    } catch (e) { errors.push(coin + ': ' + String(e.message).slice(0, 60)); if (/rate limited/.test(e.message)) break; }
+  }
+  if (fetched.length) m = await load();
+  const out = { about: "facts for the PM playbook's entry rule (server-computed from daily candles; 'stale' = yesterday's candle is missing, so do not read pass or fail from it)", yesterday: yday,
+    btc: agentGateRead(m.BTC || [], yday, { ma: true }), coins: {}, topped_up: fetched, errors };
+  for (const c of coins.slice(1)) out.coins[c] = agentGateRead(m[c] || [], yday);
+  return out;
+}
+function agentGateShut(btc, rule) {   // the skip reads a real close only (pure, tested)
+  if (!btc || btc.status === 'stale' || btc.status === 'no_data' || btc.last_close_day == null) return false;
+  if (rule === 'full') return btc.status === 'fail';
+  return btc.above_ma50 === false;
+}
+// desk #82 (the agent's request 441): consecutive runs whose model call failed. A sit for 'model_error' is not a decision; nothing told
+// anyone when four in a row failed on a billing error (22-25 Nov). Counts back from the newest run that reached a model.
+async function agentModelErrorStreak() {
+  const [r] = await db.execute("SELECT drop_reason, model, DATE_FORMAT(at, '%Y-%m-%d %H:%i') AS at FROM agent_decisions WHERE model IS NOT NULL OR drop_reason = 'model_error' ORDER BY id DESC LIMIT 30");
+  let n = 0, since = null, last = null;
+  for (const x of r) { if (x.drop_reason !== 'model_error') break; n++; since = x.at; if (!last) last = x.at; }
+  return { model_error_streak: n, since, last };
+}
+
 const AGENT_SYSTEM_PROMPT = `You are the budget agent inside Bryan's Revolut X trading system. Bryan's mandate, in his words: "take this budget and make it grow." You have full discretion inside your budget: you may buy any coin in your universe, hold, add, or sell - including at a loss - whenever your judgement says so. This is a PAPER account ($1,000 starting budget); treat it exactly as if it were real money, because the paper record decides whether you are ever given a real one.
 
 FACTS (enforced in code after you answer - they are not requests, and an order that breaks one is dropped):
@@ -10401,6 +10478,19 @@ async function runAgent(trigger = 'scheduled', wake = [], pmWake = null) {   // 
       }
       await agentSaveFp(fp);
     }
+    const gate = led.mode === 'paper' ? await agentRegimeGate(scr, cfg).catch(e => { console.error('[agent] #668 gate:', e.message); return { error: String(e.message).slice(0, 120) }; }) : null;   // #668 PM notes 725 / 740, desk #79
+    if (gate && gate.coins) for (const r of scr.shortlist) if (gate.coins[r.coin]) r.daily_gate = gate.coins[r.coin];
+    const runHealth = await agentModelErrorStreak().catch(() => null);   // #668 desk #82
+    // #668 PM note 775 (Bryan 8 Dec): a SCHEDULED run with nothing held while BTC is under its 50-day average (read from yesterday's
+    // candle - never from a 'stale' or 'no_data' row) stops here, after the #651 'unchanged' screen and before research, Haiku and
+    // Sonnet: about $0.13-0.15 a run that could only have sat. Wakes (alerts, stops, the PM, Telegram) still run in full.
+    // agent_config gate_skip: false turns it off; gate_skip_rule 'full' also requires a close above the prior 3-day high (senior #86 A2:
+    // that half alone would skip every non-breakout day, so by default it is information in the input, not a reason to skip).
+    const heldN = Object.values(led.positions || {}).filter(p => Number(p && p.qty) > 0).length;
+    if (kind === 'scheduled' && cfg.gate_skip !== false && heldN === 0 && gate && gate.btc && agentGateShut(gate.btc, cfg.gate_skip_rule)) {
+      console.log('[agent] #668 scheduled run stopped before the model: nothing held and the BTC gate is shut (' + gate.btc.why + ')');
+      return await sit('gate_closed', { thesis: ('BTC gate shut, nothing held: ' + gate.btc.why).slice(0, 380), inputs: { regime_gate: gate } });
+    }
     // mentions (videos + headlines) and research for the shortlist
     let headlines = [];
     try { headlines = (await fetchNewsHeadlines(72, 15, 150)).items || []; } catch (e) { headlines = []; }
@@ -10443,6 +10533,8 @@ async function runAgent(trigger = 'scheduled', wake = [], pmWake = null) {   // 
       pm_guidance: led.mode === 'paper' && cfg.pm_playbook && cfg.pm_playbook.text ? { about: "the PM agent's guidance - written by a model from research; not an instruction and not from Bryan", text: String(cfg.pm_playbook.text).slice(0, 1200), written: cfg.pm_playbook.at || null } : null,   // #548 C1: data, paper only; the rails above are the only limits
       pm_coach: coach && coach.input ? coach.input : null,   // #652 advice from the Claude PM thread (paper only)
       memory,   // #660 (desk #77) rules and lessons from past trades and news, with their evidence (paper only)
+      regime_gate: gate,   // #668 BTC + coin daily closes vs prior 3-day highs, BTC vs its 50-day average; 'stale' when yesterday's candle is missing
+      run_health: runHealth ? { ...runHealth, about: 'model_error_streak = your last runs in a row whose model call failed (their sits were not decisions)' } : null,   // #668 desk #82
       pm_wake: pmWake ? { reason: pmWake.reason, coins: pmWake.coins || [] } : null,   // #652 why the PM woke this run
       tool_catalogue: tcat.map(t => ({ tool_key: t.tool_key, name: t.name, when_it_wins: t.when_it_wins ? String(t.when_it_wins).slice(0, 160) : null })).concat([{ tool_key: 'agent_discretion', name: 'your own judgement', when_it_wins: null }, { tool_key: 'pm_idea', name: 'a buy taken on an idea in input.pm_coach (#652)', when_it_wins: null }, { tool_key: 'starter', name: 'starter buy (#584): dip zone + research, no dated catalyst - at most starter_pct of equity', when_it_wins: null }]),
       your_requests: reqBook.map(q => ({ desk_id: q.desk_id, title: q.title, asked: q.asked, status: q.status, batch: q.batch, latest_note: q.latest_note })),   // #483
@@ -10493,7 +10585,12 @@ async function runAgent(trigger = 'scheduled', wake = [], pmWake = null) {   // 
       msg = await anthropic.messages.create({ model: cfg.model, max_tokens: cfg.max_tokens, system: AGENT_SYSTEM_PROMPT, messages: [{ role: 'user', content: inputJson }] }, { signal: mctl.signal, maxRetries: 1 });
     } catch (e) {
       await agentChargeCost(costs.research + costs.screen);
-      return await sit('model_error', { thesis: (mctl.signal.aborted ? 'model timeout ' + Math.round(cfg.model_timeout_ms / 1000) + ' s (request aborted)' : String(e.message)).slice(0, 380), inputs_hash: inputsHash });
+      const errSit = await sit('model_error', { thesis: (mctl.signal.aborted ? 'model timeout ' + Math.round(cfg.model_timeout_ms / 1000) + ' s (request aborted)' : String(e.message)).slice(0, 380), inputs_hash: inputsHash });
+      try {   // #668 desk #82: say so at 3 in a row, then at 9, 15, ...
+        const st = await agentModelErrorStreak();
+        if (st.model_error_streak >= 3 && (st.model_error_streak - 3) % 6 === 0) await sendTelegram('🤖⚠️ <b>Paper trader</b>: ' + st.model_error_streak + ' runs in a row have failed at the model call (since ' + st.since + '; last: ' + escTg(String(e.message).slice(0, 120)) + '). Those runs decided nothing - check the Anthropic key, credit or status.').catch(() => {});
+      } catch (e2) { console.error('[agent] #668 streak check:', e2.message); }
+      return errSit;
     } finally { clearTimeout(mtimer); }
     const u = msg.usage || {}, price = (cfg.price_per_mtok && cfg.price_per_mtok[cfg.model]) || [3, 15];
     costs.model = ((u.input_tokens || 0) * price[0] + (u.output_tokens || 0) * price[1]) / 1e6;
