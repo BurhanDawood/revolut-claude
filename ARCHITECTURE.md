@@ -212,6 +212,10 @@ The **trade detector** (`previousBalances`, the 5-min loop, its full-exit check 
 ### 2.8 Reconciliation (#55)
 Nightly at 3 AM: compares Revolut `/balances` (available) + Kraken balances against non-legacy tranche sums per `symbol,exchange`. Tolerance 0.5%; skips untracked/dust; tags `system > available` as possible open-order (a resting limit reserves coin). Telegram only on *new* drift. This institutionalised the manual ground-truth check that originally caught the #47 phantom-tranche bug.
 
+### 2.8d Leverage-reset signal (#671)
+
+PM note 163's checklist, stored hourly at :50 in `market_regime` (`levSnapshot`): Fear & Greed (alternative.me), and funding + open interest from Hyperliquid's public `metaAndAssetCtxs` (BTC funding, OI-weighted funding of all perps, median funding of the 30 biggest alts, BTC / ETH / alt OI in USD, alt-to-BTC OI ratio). `levJudge`: reset = 2 of 3 of (alt/BTC OI ratio down 15%+ over 7 days; OI-weighted funding below 0; F&G 25 or lower). A crossing of the 2-of-3 line (either way) sends one Telegram line and a team note to all (`system_config.lev_reset_state`). Shown in `macroSnapshot().leverage` (paper trader input, get_portfolio_summary / context tools) and the PM agent watch (`market_regime`). Hyperliquid is one venue (Binance / Bybit refuse US-hosted servers), so it reads positioning, not the whole market. Records only; kept 400 days.
+
 ### 2.8c Small records fixes (#670)
 
 - `/spend` counts Gemini grounded searches (`aiGeminiUsage` adds `webSearchQueries` to the usage the ledger reads; `aiSpendUsd` prices a Gemini search at $0.014, a Claude web search at $0.01). The two grounded call sites are the paper trader's research and the morning brief.
@@ -476,6 +480,7 @@ The **`dev_log`** and the spec desk are the live boards. Open after the 13 Oct s
 
 | Batch | Date | What changed |
 | --- | --- | --- |
+| #671 | 2026-12-08 | Leverage-reset signal (PM note 163, §2.8d): hourly Fear & Greed + Hyperliquid funding / open interest in `market_regime`; 2-of-3 reset judgement in macro context and the PM agent watch; Telegram + team note only on a crossing. Records only. |
 | #670 | 2026-12-08 | Records fixes (§2.8c): Gemini search fees in /spend; PM note tap-through writes a hand-over (PM note 157); her-coin rotations never scored as regret (PM note 166). |
 | #669 | 2026-12-08 | PM task 655: Sensei's Morning Forecast feed (source 9) read hourly (`auto_fetch`, `rssAutoFetchTick`); `macro_news` (title + summary line, last 26 h) in the paper trader's input and the PM agent's watch; RSS text entity-decoded. Records only. |
 | #668 | 2026-12-08 | Paper trader input bundle (PM notes 725 / 740 / 775, desk #79 / #82 / #83): regime-gate facts from daily candles (stale-aware, top-up), scheduled runs skip the model when nothing is held and BTC is under its 50-day average, model-error streak in the input and on Telegram, research charged at metered cost and retried once when cut off (§3.3). Paper only. |
