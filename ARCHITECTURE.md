@@ -212,6 +212,10 @@ The **trade detector** (`previousBalances`, the 5-min loop, its full-exit check 
 ### 2.8 Reconciliation (#55)
 Nightly at 3 AM: compares Revolut `/balances` (available) + Kraken balances against non-legacy tranche sums per `symbol,exchange`. Tolerance 0.5%; skips untracked/dust; tags `system > available` as possible open-order (a resting limit reserves coin). Telegram only on *new* drift. This institutionalised the manual ground-truth check that originally caught the #47 phantom-tranche bug.
 
+### 2.8b Venue-blind alarm (#667)
+
+Every `revolutRequest` reports whether Revolut X answered (`venueMark`): any HTTP answer under 500 counts as the venue being there; a 5xx, a timeout or no connection is a failure. When every call has failed for 10 min (`VENUE_BLIND.after_ms`), one Telegram line says so and what it means (no prices, stops and loops blind; nothing retried or repaired from Kraken prices); then one line an hour; then one "back" line that warns the next balance check may report gap trades. A 60 s timer (`venueBlindTick`) decides from `venueBlindStep` (pure). Read-only: the fail-closed behaviour while the venue is down is unchanged. Asked for by Fable after the 19-20 Oct 25 h outage (notes 312, 640).
+
 ### 2.9 Authoritative order reads (#326 Build 1)
 `fetchExchangeOrders` pages Revolut X historical orders read-only, and `fetchOrderFills` retrieves per-order fill breakdowns (`GET /orders/${orderId}/fills`). Empirically established venue constraint: the `/orders/historical` endpoint is accepted with NO query string and rejected with ANY query string regardless of parameter encoding or signature scope. Consequently, `fetchExchangeOrders` queries the bare endpoint and performs date-range and symbol filtering client-side. Venue payloads deliver `created_date` as an epoch integer and symbols in slash form (`COTI/USD`), both normalized in runtime wrappers. Exposed via `GET /api/dev/orders-sync` and `get_trading_data include=['exchange_orders']`, this layer exists strictly to quantify tranche drift against exchange ground truth, not to mutate ledger state or fix drift.
 
@@ -463,6 +467,7 @@ The **`dev_log`** and the spec desk are the live boards. Open after the 13 Oct s
 
 | Batch | Date | What changed |
 | --- | --- | --- |
+| #667 | 2026-12-08 | Venue-blind alarm (Fable notes 312 / 640): Telegram when every Revolut X call has failed for 10 min, hourly while it lasts, once when it is back (§2.8b). Read-only. |
 | #666 | 2026-12-04 | Dev task #443 (P1): a coin wholly on a card hold (SOL 0.154574 after Bryan's 3 Dec sale) no longer flips between full exit and re-entry - the full-exit check reads the raw total like the detector (`rxDetectQty`) and settles card payments (`fullExit666`); a same-quantity flip with no Revolut X trade is not journalled (CHECK 4). One-time clean-up `phantom666Cleanup` (10 min after boot): the phantom SOL rows archived and removed with their cash flows, lots, tax lots and audit rows, SOL cycle count and entry restored. Empty loops switch off after 1 h (was 72 h) and report only "nothing held" (JTO). Money path. |
 | #665 | 2026-11-09 | System check money items (scheduled check-in): the chase counts a cancel only when the order reads dead (else stops as may-be-resting); undo of a Kraken auto-sale buys back on Kraken; the checklist's floor line uses the real sell floor. Money path; senior first pass. The analysis-path breached trail is left for Bryan's decision. |
 | #664 | 2026-11-08 | Weekly drift check: §2.4 schedule brought up to date (lessons, news reactions, passed-over coins, coach scores, `ai_spend` prune, caps reload, the paper trader's 3 runs a day). Docs only. |

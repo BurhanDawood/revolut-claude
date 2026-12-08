@@ -261,6 +261,7 @@ async function revolutRequest(method, path, body = null, signPathOverride = null
     response = await fetch(`${BASE_URL}${path}`, { ...fetchOptions, signal: AbortSignal.timeout(toMs) });
     text = await response.text();
   } catch (e) {
+    venueMark(false, method + ' ' + String(path).split('?')[0] + ': ' + (e && (e.name === 'TimeoutError' || e.name === 'AbortError') ? 'no answer in ' + (toMs / 1000) + ' s' : String(e && e.message || e)));   // #667
     if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
       const te = new Error('Revolut X ' + method + ' ' + String(path).split('?')[0] + ' timed out after ' + (toMs / 1000) + ' s' + (method === 'GET' ? '' : ' - it may still have been carried out'));
       te.timedOut = true;
@@ -269,6 +270,7 @@ async function revolutRequest(method, path, body = null, signPathOverride = null
     }
     throw e;
   }
+  venueMark(response.status < 500, method + ' ' + String(path).split('?')[0] + ': HTTP ' + response.status);   // #667 any answer under 500 (a 4xx or a 429 too) means the venue is there
   if (method === 'POST') {
     console.log('[revolut] Response status:', response.status);
     console.log('[revolut] Response body:', text);
@@ -285,6 +287,47 @@ async function revolutRequest(method, path, body = null, signPathOverride = null
   if (opts && opts.withStatus) { let parsed = null; try { parsed = JSON.parse(text); } catch (e) { parsed = { raw: text.substring(0, 200) }; } return { status: response.status, ok: response.ok, body: parsed }; }
   if (method === 'GET' && path === '/balances' && !(opts && opts.rawBalances)) return rxNormaliseBalances(JSON.parse(text));   // #537
   return JSON.parse(text);
+}
+
+// #667 VENUE-BLIND ALARM (Fable notes 312 / 640; Bryan 8 Dec "Let's do 1 and 2"). On 19-20 Oct every Revolut X call answered HTTP 500
+// for ~25 h and the only sign was a health line about HIGH's arm watcher. Now: when EVERY call has failed (a 5xx, a timeout or no
+// connection - any answer under 500 counts as the venue being there) for 10 minutes, one Telegram line; then one an hour while it
+// lasts; then one "back" line. Read-only: it changes nothing. While the venue is down the code already fails closed (no price ->
+// nothing fires; no partial balance read is used for detection; orders are not retried) and that is unchanged.
+const VENUE_BLIND = { after_ms: 10 * 60000, repeat_ms: 60 * 60000, tick_ms: 60000 };
+const _venue = { okAt: 0, failSince: 0, fails: 0, lastErr: '', downSince: 0, toldAt: 0 };
+function venueMark(ok, what) {   // never throws
+  try {
+    const now = Date.now();
+    if (ok) { _venue.okAt = now; _venue.failSince = 0; _venue.fails = 0; return; }
+    if (!_venue.failSince) _venue.failSince = now;
+    _venue.fails++; _venue.lastErr = String(what || '').slice(0, 140);
+  } catch (e) { /* never in the way of a venue call */ }
+}
+function venueBlindStep(v, now, cfg = VENUE_BLIND) {   // what to say now, if anything (pure, tested)
+  if (v.downSince) {   // already told it is down
+    if (!v.failSince) return { say: 'back', mins: Math.max(1, Math.round((now - v.downSince) / 60000)) };   // a call has answered since
+    if (now - v.toldAt >= cfg.repeat_ms) return { say: 'still', mins: Math.round((now - v.failSince) / 60000) };
+    return null;
+  }
+  if (v.failSince && now - v.failSince >= cfg.after_ms) return { say: 'down', mins: Math.round((now - v.failSince) / 60000) };
+  return null;
+}
+function venueBlindText(s, v) {   // (pure, tested)
+  const dur = (m) => m >= 120 ? Math.floor(m / 60) + ' h ' + (m % 60) + ' min' : m + ' min';
+  if (s.say === 'back') return '✅ <b>Revolut X is answering again</b> after about ' + dur(s.mins) + '. The next balance check may report trades made during the gap - check them against your Revolut app before acting on them.';
+  return '🚨 <b>Revolut X ' + (s.say === 'still' ? 'still ' : '') + 'is not answering</b>: every call has failed for ' + dur(s.mins) + ' (' + v.fails + ' calls; last: ' + escTg(v.lastErr || '?') + ').' +
+    (s.say === 'down' ? '\nUntil it is back nothing automatic can see prices, sell or buy on Revolut X: stops, loops and spike insurance are blind, and nothing is retried or repaired from Kraken prices. If you want protection meanwhile, set it in the Revolut app. I will message once an hour while this lasts, and once when it is back.' : '');
+}
+async function venueBlindTick() {
+  const now = Date.now(), s = venueBlindStep(_venue, now);
+  if (!s) return null;
+  const text = venueBlindText(s, _venue);
+  if (s.say === 'down') _venue.downSince = _venue.failSince;
+  if (s.say === 'back') { _venue.downSince = 0; _venue.toldAt = 0; } else _venue.toldAt = now;
+  console.log('[venue] #667 ' + s.say + ' (' + s.mins + ' min)' + (s.say === 'back' ? '' : ' last: ' + _venue.lastErr));
+  await sendTelegram(text).catch(e => console.error('[venue] #667 Telegram failed:', e.message));
+  return s;
 }
 
 // #537 (dev #420, Bryan 1 Oct: "don't want this confusing us again"). Revolut's /balances `reserved` holds more than our own
@@ -24101,6 +24144,7 @@ setTimeout(() => { agentBootCleanup().catch(e => console.error('[agent] boot cle
 setTimeout(() => { agentClockStart().catch(e => console.error('[agent] #549 clock start failed:', e.message)); }, 45 * 1000);
 cron.schedule('10 18 * * 0', () => { pmFollowWeekly().catch(e => console.error('[pm-follow] #559 weekly note failed:', e.message)); }, { timezone: 'Europe/London' });   // #559 Sunday 18:10
 setTimeout(() => { cardSpendWatchTick().catch(() => {}); setInterval(() => { cardSpendWatchTick().catch(() => {}); }, CARD_WATCH.every_ms); }, 90 * 1000);   // #486 coin card spends at the hold
+setInterval(() => { venueBlindTick().catch(e => console.error('[venue] #667 tick failed:', e.message)); }, VENUE_BLIND.tick_ms);   // #667 venue-blind alarm (read-only)
 setTimeout(() => { phantom666Cleanup().then(r => console.log('[phantom] #666 ' + JSON.stringify(r))).catch(e => console.error('[phantom] #666 clean-up failed (tried again at the next boot):', e.message)); }, 10 * 60 * 1000);   // #666 once, after the fixed detector has run
 cron.schedule('15 9 * * *', async () => {   // #416 daily brief (Bryan 24 Sep): snapshot + Gemini news; replaces the 'open Claude PM' reminder (now the brief's last line)
   try { await sendMorningBriefing(); }
