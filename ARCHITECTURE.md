@@ -212,6 +212,11 @@ The **trade detector** (`previousBalances`, the 5-min loop, its full-exit check 
 ### 2.8 Reconciliation (#55)
 Nightly at 3 AM: compares Revolut `/balances` (available) + Kraken balances against non-legacy tranche sums per `symbol,exchange`. Tolerance 0.5%; skips untracked/dust; tags `system > available` as possible open-order (a resting limit reserves coin). Telegram only on *new* drift. This institutionalised the manual ground-truth check that originally caught the #47 phantom-tranche bug.
 
+### 2.8f Paper trader: bounce confirmation and stop moves (#673)
+
+- Desk #73 (agent request 438): `dipConfirmFromBars` adds `bounce_confirmed` - in the 8-15% / RSI zone AND the last closed 1h candle (`t + 1h <= now`) closed above the previous one while itself 8-15% under the 48 h high. `agentStarterCheck` drops a starter without it (`starter_no_bounce`). The watch-list DIP ZONE Telegram line still fires on `in_zone` and says whether the hourly closes have turned up.
+- Desk #67 (agent request 436; Fable 18 Oct: paper only, never removed, never a writer for Bryan's stops or targets): the agent can answer `{"side":"stop","stop_price":..}` on a coin it holds. It is not an order (not in `orders_per_run`), must be below the live mid, and is recorded append-only as an `agent_decisions` row (side `stop`, status `stop_set`); `agentArmPositionAlerts` arms the latest of a filled buy's stop or a stop move. The run's Telegram line lists stops moved.
+
 ### 2.8e UNI burn tracker (#672)
 
 PM note 170. Daily at 06:40 London (`unibRefresh`): DefiLlama's Uniswap `dailyHoldersRevenue` (the fee share that buys back and burns UNI; free, no key), total and the Robinhood Chain part, for the last 120 closed UTC days, into `uni_burn_daily`; UNI burned = that USD / UNI's daily close from Revolut X candles (an estimate). `unibView()` gives the 3-day average against the 50,000 UNI/day line; a crossing (either way) sends one Telegram line and a team note to all (`system_config.unib_above`). Shown in `macroSnapshot().uni_burn` and the PM agent watch. Records only.
@@ -484,6 +489,7 @@ The **`dev_log`** and the spec desk are the live boards. Open after the 13 Oct s
 
 | Batch | Date | What changed |
 | --- | --- | --- |
+| #673 | 2026-12-08 | Paper trader (§2.8f): starter buys need a bounce on the closed hourly candles (desk #73); the agent can move the stop on a held position without trading (desk #67). Paper only. |
 | #672 | 2026-12-08 | UNI burn tracker (PM note 170, §2.8e): daily DefiLlama holders revenue (total + Robinhood Chain) / UNI close = UNI burned; 3-day average vs 50,000 a day in macro context and the PM agent watch; note + Telegram only on a crossing. Records only. |
 | #671 | 2026-12-08 | Leverage-reset signal (PM note 163, §2.8d): hourly Fear & Greed + Hyperliquid funding / open interest in `market_regime`; 2-of-3 reset judgement in macro context and the PM agent watch; Telegram + team note only on a crossing. Records only. |
 | #670 | 2026-12-08 | Records fixes (§2.8c): Gemini search fees in /spend; PM note tap-through writes a hand-over (PM note 157); her-coin rotations never scored as regret (PM note 166). |

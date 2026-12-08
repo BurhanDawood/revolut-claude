@@ -10341,7 +10341,7 @@ FACTS (enforced in code after you answer - they are not requests, and an order t
 - STARTER BUYS (Bryan, 7 Oct: "it hasn't been trading" - he wants you trading): a coin with dip.in_zone true and research behind it, but no dated catalyst, may get a STARTER buy of at most starter_pct (10%) of your equity - give it tool_key "starter". Code caps a starter at that size and drops one on a coin that is not in the dip zone or has no research. A coin whose catalyst.dated is true may still get your normal size. A starter is a real position: thesis, invalidation, stop_price as always.
 - Your own notes or the PM guidance written before 7 Oct that say every entry needs a dated catalyst predate Bryan's starter permission: they do not rule out a starter. Judge each starter setup on its research (a real reason it fell, like a token unlock, is a fine reason to pass; the lack of a dated catalyst is not).
 - A researched coin carries "catalyst" (your request, spec #40): dated = a catalyst names a day within 60 days (next_date, days_away, what); "Q4", "soon" or "unknown" do not count (vague = how many were undated).
-- Each shortlisted coin carries "dip" (your request, spec #1): off_high_pct below its 48 h high, rsi_1h, and in_zone = 8-15% off the high with 1h RSI < 45. It marks a candidate trough, not a bottom: weigh it with the shape, the base rates and your research; it is not a buy rule.
+- Each shortlisted coin carries "dip" (your request, spec #1): off_high_pct below its 48 h high, rsi_1h, and in_zone = 8-15% off the high with 1h RSI < 45; bounce_confirmed = the last CLOSED hourly candle closed higher than the one before while still in the zone (a STARTER buy is dropped without it - #673). It marks a candidate trough, not a bottom: weigh it with the shape, the base rates and your research; it is not a buy rule.
 - A woken run is narrow: the shortlist is only the coins that woke you plus what you hold; the next scheduled run screens everything again.
 - A STOP wake (trigger alert_stop) means the price stayed through your level for 15 min, or broke well past it. It is information, not an order: compare the live mid with last_closed_1h (the last completed hourly candle) and range_72h.low before selling. Holding with a re-thought stop_price is a valid answer when the hourly close is still above the level and your thesis stands; selling is right when the close confirms the break or the thesis is gone.
 - Between runs you can be WOKEN by your own alerts. Every run replaces all your alerts with the "alerts" list you return (at most max_alerts; each lasts "hours", 1-72, default 24) - restate any you still want. Your held positions also wake you automatically: at the stop_price you gave when buying, and on a position_drop_pct fall since the run. At most wakes_per_day wake-ups a day, 30 min apart, for your own alerts (position alerts always wake you); an alert that fires past that cap is shown to your next run as alerts_fired_while_you_could_not_be_woken. If input.woken_by is set, this run exists because those alerts fired: deal with them first. A wake-up costs the same as a run, so set alerts that would change your decision, not curiosities.
@@ -10366,7 +10366,7 @@ ANSWER with ONE JSON object and nothing else:
  "sit_reason":"when actions is empty: why (max 350 chars)","notes_for_self":"what to remember next run (max 1,500 chars)","watch_next":["SYM", {"symbol":"SYM","entry_low":1.2,"entry_high":1.3,"invalidation":1.1,"breakout_above":null,"thesis":"max 150 chars","hours":24}],
  "requests":[{"title":"a tool or data you need","why":"","evidence":"the coin / decision it blocked","how_to_measure":""}],
  "pm_stances":[{"id":12,"stance":"agree|decline|wait","line":"why, max 150 chars"}]}
-watch_next: up to 5 coins to research next run, each a symbol or an object with an entry zone. A zone arms a watch-list wake: the price falling to entry_high (or rising past breakout_above) wakes you for that coin, at most once per coin per 4 h, counted in wakes_per_day; your own alerts work as before. A buy gives usd (dollars to spend) and should give stop_price (the price that proves it wrong - you are woken there). A sell gives qty (coin quantity) or "qty":"all". At most 3 requests. drop_from_high_pct / rise_from_low_pct count from the highest / lowest price seen after the alert is set (value = percent, e.g. 8).`;
+watch_next: up to 5 coins to research next run, each a symbol or an object with an entry zone. A zone arms a watch-list wake: the price falling to entry_high (or rising past breakout_above) wakes you for that coin, at most once per coin per 4 h, counted in wakes_per_day; your own alerts work as before. A buy gives usd (dollars to spend) and should give stop_price (the price that proves it wrong - you are woken there). A sell gives qty (coin quantity) or "qty":"all". To MOVE THE STOP on a coin you hold without trading, add {"symbol":"XXX","side":"stop","stop_price":0.123,"thesis":"why"}: not an order, not counted in orders_per_run, only on a coin you hold, only below the current price; raising or lowering it is allowed on paper (every move is recorded and shown to your coach) - it replaces the stop that wakes you. At most 3 requests. drop_from_high_pct / rise_from_low_pct count from the highest / lowest price seen after the alert is set (value = percent, e.g. 8).`;
 const AGENT_STARTER = { pct: 10 };   // #584 Bryan 7 Oct "Yes, 10% starters"
 const _starterSeen = new Map();   // #585 coin -> when a starter setup last went to the decision model (12 h, so one stuck coin cannot buy Sonnet every run)
 function agentStarterFresh(shortlist, nowMs = Date.now()) {
@@ -10377,6 +10377,7 @@ function agentStarterFresh(shortlist, nowMs = Date.now()) {
 function agentStarterCheck(s) {   // null = allowed; otherwise the drop reason
   if (!s) return 'starter_not_shortlisted';
   if (!(s.dip && s.dip.in_zone)) return 'starter_not_in_zone';
+  if (!s.dip.bounce_confirmed) return 'starter_no_bounce';   // #673 desk #73: not into a still-falling knife
   if (!s.research || s.research.error) return 'starter_no_research';
   return null;
 }
@@ -10394,7 +10395,14 @@ function agentParseDecision(text) {
     if (!x || typeof x !== 'object') return { ok: false, error: 'action ' + i + ' is not an object' };
     const coin = String(x.symbol || '').toUpperCase().replace(/[\/-]USD$/, '').replace(/^\$/, '');
     if (!/^[A-Z0-9]{1,15}$/.test(coin)) return { ok: false, error: 'action ' + i + ': bad symbol' };
-    if (!['buy', 'sell'].includes(x.side)) return { ok: false, error: 'action ' + i + ': side must be buy or sell' };
+    if (!['buy', 'sell', 'stop'].includes(x.side)) return { ok: false, error: 'action ' + i + ': side must be buy, sell or stop' };
+    if (x.side === 'stop') {   // #673 desk #67: move the stop on a held position - not an order
+      const sp = Number(x.stop_price);
+      if (!(sp > 0 && isFinite(sp))) return { ok: false, error: 'action ' + i + ': a stop needs stop_price > 0 (a stop can be moved, never removed)' };
+      if (typeof x.thesis !== 'string' || !x.thesis.trim()) return { ok: false, error: 'action ' + i + ': thesis missing' };
+      actions.push({ coin, side: 'stop', usd: null, qty: null, all: false, thesis: str(x.thesis, 400), tool_key: 'stop_update', horizon: null, invalidation: null, confidence: null, stop_price: sp, uses: [] });
+      continue;
+    }
     const usd = x.usd == null ? null : Number(x.usd), all = x.qty === 'all', qty = x.qty == null || all ? null : Number(x.qty);
     if (x.side === 'buy' && !(usd > 0 && isFinite(usd))) return { ok: false, error: 'action ' + i + ': a buy needs usd > 0' };
     if (x.side === 'sell' && !all && !(qty > 0 && isFinite(qty))) return { ok: false, error: 'action ' + i + ': a sell needs qty > 0 or "all"' };
@@ -10614,11 +10622,19 @@ async function runAgent(trigger = 'scheduled', wake = [], pmWake = null) {   // 
     const firstInputs = { input, watch_next: dv.watch_next, requests: dv.requests, research_cost_usd: costs.research, model_cost_usd: costs.model };
     const done = [];
     if (!dv.actions.length) await agentInsertDecision({ run_id: runId, trigger_kind: kind, status: 'sit', drop_reason: 'no_action', thesis: dv.sit_reason || 'no reason given', notes_for_self: dv.notes_for_self, inputs: firstInputs, ...first });
+    let ordersN = 0;   // #673 stop moves are not orders: they do not count toward orders_per_run
     for (const [i, a] of dv.actions.entries()) {
       const isFirst = i === 0;
       const base = { run_id: runId, trigger_kind: kind, route: tag.route, symbol: a.coin + '-USD', side: a.side, usd: a.usd, qty: a.qty, thesis: a.thesis, tool_key: a.tool_key, horizon: a.horizon, invalidation: a.invalidation, confidence: a.confidence, stop_price: a.stop_price, inputs_hash: inputsHash, uses: a.uses, btc_mid: scr.tick.BTC ? scr.tick.BTC.mid : null,   // #484
         ...(isFirst ? { ...first, notes_for_self: dv.notes_for_self, inputs: firstInputs } : {}) };
-      if (i >= cfg.orders_per_run) { await agentInsertDecision({ ...base, status: 'dropped_rail', drop_reason: 'orders_per_run' }); done.push({ a, status: 'dropped_rail', reason: 'orders_per_run' }); continue; }
+      if (a.side === 'stop') {   // #673 desk #67 (Fable 18 Oct: paper only; a stop may be moved, never removed; never a writer for Bryan's stops or targets)
+        const held = Number(((await readAgentLedger()).positions[a.coin] || {}).qty) > 0, mid = scr.tick[a.coin] ? scr.tick[a.coin].mid : null;
+        const why = !held ? 'not_held' : !(mid > 0) ? 'unknown_symbol' : !(a.stop_price < mid) ? 'stop_not_below_price' : null;
+        await agentInsertDecision({ ...base, side: 'stop', usd: null, qty: null, status: why ? 'dropped_rail' : 'stop_set', drop_reason: why });
+        done.push({ a, status: why ? 'dropped_rail' : 'stop_set', reason: why });
+        continue;
+      }
+      if (ordersN++ >= cfg.orders_per_run) { await agentInsertDecision({ ...base, status: 'dropped_rail', drop_reason: 'orders_per_run' }); done.push({ a, status: 'dropped_rail', reason: 'orders_per_run' }); continue; }
       if (!scr.tick[a.coin]) { await agentInsertDecision({ ...base, status: 'dropped_rail', drop_reason: 'unknown_symbol' }); done.push({ a, status: 'dropped_rail', reason: 'unknown_symbol' }); continue; }
       if (a.side === 'sell' && a.all) { const cur = await readAgentLedger(); base.qty = Number((cur.positions[a.coin] || {}).qty) || 0; if (!(base.qty > 0)) { await agentInsertDecision({ ...base, qty: null, status: 'dropped_rail', drop_reason: 'not_held' }); done.push({ a, status: 'dropped_rail', reason: 'not_held' }); continue; } }
       if (a.side === 'buy' && a.tool_key === 'starter') {   // #584 Bryan 7 Oct: starters only on a researched dip-zone coin, capped at AGENT_STARTER.pct of equity
@@ -10640,9 +10656,10 @@ async function runAgent(trigger = 'scheduled', wake = [], pmWake = null) {   // 
     const armedN = await agentArmAlerts(runId, dv.alerts, scr.tick, cfg).catch(e => { console.error('[agent] #A2e arming alerts failed:', e.message); return null; });
     await watchArmTrader(runId, dv.watch_zones, scr.tick, cfg).catch(e => console.error('[agent] #654 watch zones:', e.message));
     if (coach && coach.input) await watchRearmCoach(scr.tick).catch(e => console.error('[agent] #655 coach re-arm:', e.message));
-    const fills = done.filter(d => d.status === 'filled').length, drops = done.filter(d => d.status !== 'filled');
+    const fills = done.filter(d => d.status === 'filled').length, drops = done.filter(d => d.status !== 'filled' && d.status !== 'stop_set'), stopsMoved = done.filter(d => d.status === 'stop_set');   // #673
     const after = await agentEquity(await readAgentLedger()).catch(() => null);
     await sendTelegram('🤖 <b>Agent run</b> (' + (woken ? (kind === 'alert_stop' ? '🛑 ' : '') + 'woken: ' + escTg((wake || []).map(agentAlertText).join('; ')) : kind) + ') - ' + (dv.actions.length ? fills + ' filled' + (drops.length ? ', ' + drops.length + ' dropped (' + escTg(drops.map(d => d.a.coin + ' ' + d.reason).join(', ')) + ')' : '') : 'sat out: ' + escTg(String(dv.sit_reason || '').slice(0, 400))) +
+      (stopsMoved.length ? '\n🛑 Stop moved (paper): ' + escTg(stopsMoved.map(d => d.a.coin + ' to ' + d.a.stop_price).join('; ')) : '') +   // #673
       '\nResearch: ' + (costs.ok || 0) + ' new' + (costs.ungrounded ? ' (' + costs.ungrounded + ' without web search)' : '') + ', ' + (costs.cached || 0) + ' cached, ' + (costs.failed || 0) + ' failed' + (costs.firstError ? ' - ' + escTg(costs.firstError.slice(0, 160)) : '') +   // #A2b
       '\nLooked at ' + scr.shortlist.length + ' of ' + scr.all.length + ' coins - cost $' + (costs.model + costs.research + costs.screen).toFixed(3) + (tag.screen ? ' (screen flagged it: ' + escTg(tag.screen.ok ? tag.screen.reason : 'screen failed') + ')' : tag.route !== 'sonnet' ? ' (' + tag.route + ')' : '') + (after ? ' - equity $' + after.equity.toFixed(2) : '') +
       '\n⏰ Waiting for: ' + (dv.alerts.length ? escTg(dv.alerts.slice(0, cfg.max_alerts).map(a => agentAlertText({ symbol: a.coin, kind: a.kind, value: a.value })).join('; ')) : 'nothing') + (armedN == null ? ' (could not be set)' : '') +   // #A2e
@@ -11736,7 +11753,7 @@ async function agentArmPositionAlerts(runId, tick, cfg) {   // #549 the automati
   for (const [coin, pos] of Object.entries(led.positions || {})) {
     const t = tick[coin]; if (!t || !(Number(pos.qty) > 0)) continue;
     const exp = new Date(Date.now() + 6 * 3600000);
-    const [s] = await db.execute("SELECT stop_price FROM agent_decisions WHERE symbol = ? AND side = 'buy' AND status = 'filled' AND stop_price IS NOT NULL ORDER BY id DESC LIMIT 1", [coin + '-USD']);
+    const [s] = await db.execute("SELECT stop_price FROM agent_decisions WHERE symbol = ? AND ((side = 'buy' AND status = 'filled') OR (side = 'stop' AND status = 'stop_set')) AND stop_price IS NOT NULL ORDER BY id DESC LIMIT 1", [coin + '-USD']);   // #673 the latest of a buy's stop or a stop move
     const stop = s.length ? Number(s[0].stop_price) : null;
     if (stop > 0 && stop < t.mid) rows.push([runId, coin, 'price_below', stop, 'stop', 'your stop_price on ' + coin, t.mid, t.mid, t.mid, exp]);
     rows.push([runId, coin, 'price_below', Number((t.mid * (1 - cfg.position_drop_pct / 100)).toPrecision(8)), 'position_drop', coin + ' down ' + cfg.position_drop_pct + '% since this run', t.mid, t.mid, t.mid, exp]);
@@ -23290,8 +23307,14 @@ function dipConfirmFromBars(bars, px) {
   if (!(hi > 0) || !(last > 0)) return null;
   const off = (1 - last / hi) * 100;
   const inZone = rsi != null && off >= DIP_ZONE.min_off_pct && off <= DIP_ZONE.max_off_pct && rsi < DIP_ZONE.rsi_below;
+  // #673 desk #73 (the agent's request 438, Bryan accepted 25 Oct): has the fall paused? true only when the LAST CLOSED hourly candle
+  // closed above the one before it AND that closed candle is itself 8-15% under the 48 h high (never an unfinished hour's wick).
+  const closed = bars.filter(b => b && b.t != null && b.t + 3600000 <= Date.now()), lc = closed[closed.length - 1], pc = closed[closed.length - 2];
+  const lcOff = lc && lc.c > 0 ? (1 - lc.c / hi) * 100 : null;
+  const bounce = !!(lc && pc && lc.c > pc.c && lcOff != null && lcOff >= DIP_ZONE.min_off_pct && lcOff <= DIP_ZONE.max_off_pct);
   return { high_48h: Number(hi.toPrecision(6)), off_high_pct: Number(off.toFixed(1)), rsi_1h: rsi, in_zone: inZone,
-    rule: '8-15% below the 48h high and 1h RSI < 45 = a candidate trough, not a guarantee (it can keep falling)' };
+    bounce_confirmed: inZone && bounce, last_closed_vs_prev_pct: lc && pc && pc.c > 0 ? Number(((lc.c / pc.c - 1) * 100).toFixed(2)) : null,   // #673
+    rule: '8-15% below the 48h high and 1h RSI < 45 = a candidate trough, not a guarantee (it can keep falling). bounce_confirmed = also the last closed 1h candle closed higher than the one before, still in the zone - a starter buy needs it' };
 }
 let _dipBusy = false;
 async function dipAlertTick() {
@@ -23313,7 +23336,7 @@ async function dipAlertTick() {
       const lastAt = st.length && st[0].last_alert_at ? new Date(st[0].last_alert_at).getTime() : 0;
       if (d.in_zone && armed && Date.now() - lastAt >= DIP_ZONE.cooldown_h * 3600000) {
         await db.execute('INSERT INTO dip_alerts (symbol, armed, last_alert_at, last_off_pct, last_rsi) VALUES (?, 0, NOW(), ?, ?) ON DUPLICATE KEY UPDATE armed = 0, last_alert_at = NOW(), last_off_pct = VALUES(last_off_pct), last_rsi = VALUES(last_rsi)', [coin, d.off_high_pct, d.rsi_1h]);
-        await sendTelegram('📉 <b>DIP ZONE — ' + escTg(coin) + '</b> (your ' + escTg(String(row.status || 'watchlist')) + ')\n' + d.off_high_pct + '% below its 48 h high of $' + d.high_48h + ' · 1h RSI ' + d.rsi_1h +
+        await sendTelegram('📉 <b>DIP ZONE — ' + escTg(coin) + '</b> (your ' + escTg(String(row.status || 'watchlist')) + ')\n' + d.off_high_pct + '% below its 48 h high of $' + d.high_48h + ' · 1h RSI ' + d.rsi_1h + (d.bounce_confirmed ? ' · the last hourly candle closed higher' : ' · still falling on the hourly closes - awaiting a higher close') +   // #673
           '\nA candidate trough, not a guarantee: it can keep falling. Alert only, nothing is bought. Next alert for ' + escTg(coin) + ' after it recovers to within 8% of its high.').catch(() => {});
         out.alerts.push(coin);
       } else if (!armed && d.off_high_pct < DIP_ZONE.min_off_pct) {
