@@ -10343,6 +10343,7 @@ async function agentRegimeGate(scr, cfg) {   // BTC + every shortlisted / watche
   for (const c of coins.slice(1)) out.coins[c] = agentGateRead(m[c] || [], yday);
   return out;
 }
+function agentGateOpen(gate) { return !!(gate && gate.btc && gate.btc.status === 'pass'); }   // #682 the buy rail (pure, tested)
 function agentGateShut(btc, rule) {   // the skip reads a real close only (pure, tested)
   if (!btc || btc.status === 'stale' || btc.status === 'no_data' || btc.last_close_day == null) return false;
   if (rule === 'full') return btc.status === 'fail';
@@ -10394,7 +10395,7 @@ ANSWER with ONE JSON object and nothing else:
  "sit_reason":"when actions is empty: why (max 350 chars)","notes_for_self":"what to remember next run (max 1,500 chars)","watch_next":["SYM", {"symbol":"SYM","entry_low":1.2,"entry_high":1.3,"invalidation":1.1,"breakout_above":null,"thesis":"max 150 chars","hours":24}],
  "requests":[{"title":"a tool or data you need","why":"","evidence":"the coin / decision it blocked","how_to_measure":""}],
  "pm_stances":[{"id":12,"stance":"agree|decline|wait","line":"why, max 150 chars"}]}
-watch_next: up to 5 coins to research next run, each a symbol or an object with an entry zone. A zone arms a watch-list wake: the price falling to entry_high (or rising past breakout_above) wakes you for that coin, at most once per coin per 4 h, counted in wakes_per_day; your own alerts work as before. A buy gives usd (dollars to spend) and should give stop_price (the price that proves it wrong - you are woken there). A sell gives qty (coin quantity) or "qty":"all". To MOVE THE STOP on a coin you hold without trading, add {"symbol":"XXX","side":"stop","stop_price":0.123,"thesis":"why"}: not an order, not counted in orders_per_run, only on a coin you hold, only below the current price; raising or lowering it is allowed on paper (every move is recorded and shown to your coach) - it replaces the stop that wakes you. At most 3 requests. drop_from_high_pct / rise_from_low_pct count from the highest / lowest price seen after the alert is set (value = percent, e.g. 8).`;
+watch_next: up to 5 coins to research next run, each a symbol or an object with an entry zone. A zone arms a watch-list wake: the price falling to entry_high (or rising past breakout_above) wakes you for that coin, at most once per coin per 4 h, counted in wakes_per_day; your own alerts work as before. A buy gives usd (dollars to spend) and should give stop_price (the price that proves it wrong - you are woken there). A sell gives qty (coin quantity) or "qty":"all". To MOVE THE STOP on a coin you hold without trading, add {"symbol":"XXX","side":"stop","stop_price":0.123,"thesis":"why"}: not an order, not counted in orders_per_run, only on a coin you hold, only below the current price; you may RAISE it, never lower it (a lower stop is dropped as stop_move_down) - it replaces the stop that wakes you. Writing "moved the stop" in notes_for_self does NOT move it: only the stop action does. A BUY is refused in code (btc_gate_shut) unless regime_gate.btc.status is "pass". At most 3 requests. drop_from_high_pct / rise_from_low_pct count from the highest / lowest price seen after the alert is set (value = percent, e.g. 8).`;
 const AGENT_STARTER = { pct: 10 };   // #584 Bryan 7 Oct "Yes, 10% starters"
 const _starterSeen = new Map();   // #585 coin -> when a starter setup last went to the decision model (12 h, so one stuck coin cannot buy Sonnet every run)
 function agentStarterFresh(shortlist, nowMs = Date.now()) {
@@ -10657,13 +10658,16 @@ async function runAgent(trigger = 'scheduled', wake = [], pmWake = null) {   // 
         ...(isFirst ? { ...first, notes_for_self: dv.notes_for_self, inputs: firstInputs } : {}) };
       if (a.side === 'stop') {   // #673 desk #67 (Fable 18 Oct: paper only; a stop may be moved, never removed; never a writer for Bryan's stops or targets)
         const held = Number(((await readAgentLedger()).positions[a.coin] || {}).qty) > 0, mid = scr.tick[a.coin] ? scr.tick[a.coin].mid : null;
-        const why = !held ? 'not_held' : !(mid > 0) ? 'unknown_symbol' : !(a.stop_price < mid) ? 'stop_not_below_price' : null;
+        let curStop = null;   // #682 PM note 839: a stop on a held position may be raised, never lowered
+        if (held) { const [cs] = await db.execute("SELECT stop_price FROM agent_decisions WHERE symbol = ? AND ((side = 'buy' AND status = 'filled') OR (side = 'stop' AND status = 'stop_set')) AND stop_price IS NOT NULL ORDER BY id DESC LIMIT 1", [a.coin + '-USD']); curStop = cs.length ? Number(cs[0].stop_price) : null; }
+        const why = !held ? 'not_held' : !(mid > 0) ? 'unknown_symbol' : !(a.stop_price < mid) ? 'stop_not_below_price' : curStop > 0 && a.stop_price < curStop ? 'stop_move_down' : null;
         await agentInsertDecision({ ...base, side: 'stop', usd: null, qty: null, status: why ? 'dropped_rail' : 'stop_set', drop_reason: why });
         done.push({ a, status: why ? 'dropped_rail' : 'stop_set', reason: why });
         continue;
       }
       if (ordersN++ >= cfg.orders_per_run) { await agentInsertDecision({ ...base, status: 'dropped_rail', drop_reason: 'orders_per_run' }); done.push({ a, status: 'dropped_rail', reason: 'orders_per_run' }); continue; }
       if (!scr.tick[a.coin]) { await agentInsertDecision({ ...base, status: 'dropped_rail', drop_reason: 'unknown_symbol' }); done.push({ a, status: 'dropped_rail', reason: 'unknown_symbol' }); continue; }
+      if (a.side === 'buy' && cfg.gate_buy_rail !== false && !agentGateOpen(gate)) { await agentInsertDecision({ ...base, status: 'dropped_rail', drop_reason: 'btc_gate_shut' }); done.push({ a, status: 'dropped_rail', reason: 'btc_gate_shut' }); continue; }   // #682 PM notes 810/825: no paper buy unless the BTC gate passes (fail, stale, no_data or no read = shut)
       if (a.side === 'sell' && a.all) { const cur = await readAgentLedger(); base.qty = Number((cur.positions[a.coin] || {}).qty) || 0; if (!(base.qty > 0)) { await agentInsertDecision({ ...base, qty: null, status: 'dropped_rail', drop_reason: 'not_held' }); done.push({ a, status: 'dropped_rail', reason: 'not_held' }); continue; } }
       if (a.side === 'buy' && a.tool_key === 'starter') {   // #584 Bryan 7 Oct: starters only on a researched dip-zone coin, capped at AGENT_STARTER.pct of equity
         const s = scr.shortlist.find(x => x.coin === a.coin), why = agentStarterCheck(s);
@@ -24264,7 +24268,8 @@ setTimeout(() => { cantonSnapshot({ reason: 'boot' }).catch(e => console.error('
 // public info API (every perp it lists - one venue, so a read of positioning, not the whole market's; Binance and Bybit refuse US-hosted
 // servers). One row an hour at :50 in market_regime; a Telegram line and a team note only when the reset count crosses 2 (either way).
 // Records only: no rule, loop or order reads it.
-const LEV = { fng_extreme: 25, alt_ratio_drop_pct: -15, funding_neg_apr: 0, hl_url: 'https://api.hyperliquid.xyz/info', fng_url: 'https://api.alternative.me/fng/?limit=1', keep_days: 400 };
+const LEV = { hold_n: 3,   // #682 a flip is told only after 3 hourly snapshots in a row
+  fng_extreme: 25, alt_ratio_drop_pct: -15, funding_neg_apr: 0, hl_url: 'https://api.hyperliquid.xyz/info', fng_url: 'https://api.alternative.me/fng/?limit=1', keep_days: 400 };
 let _levTablesOk = false;
 async function levTables() {
   if (_levTablesOk) return;
@@ -24308,10 +24313,15 @@ async function levSnapshot() {
   const v = await levView();
   try {   // tell only on a crossing of the 2-of-3 line
     const [s] = await db.execute("SELECT config_value FROM system_config WHERE config_key = 'lev_reset_state'"); const was = s.length ? s[0].config_value === '1' : null;
-    if (v.judge && v.judge.met != null && (was === null || was !== v.judge.reset)) {
+    // #682: it flipped ON/OFF nearly every hour on 9-13 Dec (funding hovering around 0) - a new state must now hold LEV.hold_n snapshots in a row
+    const [pq] = await db.execute("SELECT config_value FROM system_config WHERE config_key = 'lev_reset_pending'").catch(() => [[]]);
+    const pend = pq.length ? String(pq[0].config_value || '') : '', want = v.judge && v.judge.met != null ? (v.judge.reset ? '1' : '0') : null;
+    const pn = want != null && was !== null && want !== (was ? '1' : '0') ? (pend.split(':')[0] === want ? (parseInt(pend.split(':')[1], 10) || 0) + 1 : 1) : 0;
+    await db.execute("INSERT INTO system_config (config_key, config_value) VALUES ('lev_reset_pending', ?) ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)", [pn ? want + ':' + pn : '']).catch(() => {});
+    if (v.judge && v.judge.met != null && (was === null || (was !== v.judge.reset && pn >= LEV.hold_n))) {
       await db.execute("INSERT INTO system_config (config_key, config_value) VALUES ('lev_reset_state', ?) ON DUPLICATE KEY UPDATE config_value = VALUES(config_value)", [v.judge.reset ? '1' : '0']);
       if (was !== null) {
-        const line = (v.judge.reset ? 'Leverage reset signal ON' : 'Leverage reset signal OFF') + ' (' + v.judge.met + ' of 3): ' + levChecksText(v);
+        const line = (v.judge.reset ? 'Leverage reset signal ON' : 'Leverage reset signal OFF') + ' (' + v.judge.met + ' of 3, held ' + LEV.hold_n + ' h): ' + levChecksText(v);
         await sendTelegram((v.judge.reset ? '🧯 ' : '🔥 ') + '<b>' + line.split(':')[0] + '</b>:' + escTg(line.slice(line.indexOf(':') + 1)) + '\nContext only - nothing trades on it.').catch(() => {});
         await db.execute("INSERT INTO pm_handovers (ts, created_by, to_role, title, note, coins, status) VALUES (?, 'system', 'all', ?, ?, 'BTC', 'open')", [Math.floor(Date.now() / 1000), line.slice(0, 115), line + '\n\n' + JSON.stringify(v.now) + '\n(#671, PM note 163: records only)']).catch(e => console.error('[regime] #671 note:', e.message));
       }
@@ -32389,8 +32399,21 @@ async function handoverWrite({ title, note, coins, from, src: srcIn } = {}) {   
   const [r] = await db.execute("INSERT INTO pm_handovers (ts, created_by, title, note, coins, status) VALUES (?, ?, ?, ?, ?, 'open')", [Math.floor(Date.now() / 1000), src, t, n, cs.join(',')]);
   return { ok: true, id: Number(r.insertId), title: t, coin: cs[0] || '', coins: cs, open: Number(o.n) + 1 };
 }
+// #682 PM note 883 (Bryan 14 Dec "Yes to all"): every reader used to take the OLDEST open notes 'to X or all' with a cap, and notes to
+// 'all' are closed by nobody - so from 9 Dec the hourly leverage notes filled pm_agent's 10 slots and the coach notes never arrived
+// (reviews #283, #290, #302 read 0). Now: the notes addressed to the reader first (oldest first, up to `own`), then the newest notes
+// to 'all' from the last 7 days (up to `all`), merged oldest first.
+const TEAM_ALL_DAYS = 7;
+async function teamNotesFor(role, cols, own, all, noteOnly = true) {
+  const k = noteOnly ? " AND kind = 'note'" : '';
+  const [a] = await db.execute('SELECT ' + cols + " FROM pm_handovers WHERE status = 'open'" + k + ' AND to_role = ? ORDER BY id ASC LIMIT ' + Math.max(1, Number(own) | 0), [role]);
+  const [b] = await db.execute('SELECT ' + cols + " FROM pm_handovers WHERE status = 'open'" + k + " AND to_role = 'all' AND ts > ? ORDER BY id DESC LIMIT " + Math.max(0, Number(all) | 0), [Math.floor(Date.now() / 1000) - TEAM_ALL_DAYS * 86400]);
+  return [...a, ...b].sort((x, y) => Number(x.id) - Number(y.id));
+}
+// #682 system notes to 'all' (leverage flips, UNI burn line, health, Canton) are records: closed after 24 h so they never pile up
+setInterval(() => { db.execute("UPDATE pm_handovers SET status = 'done', done_ts = ?, outcome = 'auto-closed after 24 h (a system record; #682)' WHERE status = 'open' AND kind = 'note' AND created_by = 'system' AND to_role = 'all' AND ts < ?", [Math.floor(Date.now() / 1000), Math.floor(Date.now() / 1000) - 86400]).catch(e => console.error('[team] #682 auto-close:', e.message)); }, 3600 * 1000);
 async function handoverList(limitDone) {
-  const [open] = await db.execute("SELECT id, ts, created_by, title, note, coins FROM pm_handovers WHERE status = 'open' AND to_role IN ('claude_pm', 'all') ORDER BY id ASC LIMIT 30");   // #547 the notes for the Claude PM thread, from any writer
+  const open = await teamNotesFor('claude_pm', 'id, ts, created_by, title, note, coins', 30, 10, false);   // #682 (was the oldest 30 to claude_pm or all)   // #547 the notes for the Claude PM thread, from any writer
   const [done] = await db.execute("SELECT id, ts, created_by, title, coins, done_ts, outcome FROM pm_handovers WHERE status = 'done' AND to_role IN ('claude_pm', 'all') ORDER BY id DESC LIMIT " + Math.max(0, Math.min(20, Number(limitDone) || 5)));
   const when = s => new Date(Number(s) * 1000).toLocaleString('en-GB', { timeZone: 'Europe/London', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
   return {
@@ -32516,7 +32539,7 @@ async function teamList({ as, everyone } = {}) {
     return { about, open: open.map(teamRow), recently_done: done.map(teamRow), tasks_open: tOpen.map(teamRow), tasks_recently_closed: tDone.map(teamRow), names: TEAM_NAMES };
   }
   if (!TEAM_ROLES.includes(me)) return { ok: false, error: 'as must be one of ' + TEAM_ROLES.join(', ') };
-  const [inbox] = await db.execute("SELECT id, ts, created_by, to_role, title, note, coins, status FROM pm_handovers WHERE status = 'open' AND kind = 'note' AND to_role IN (?, 'all') ORDER BY id ASC LIMIT 30", [me]);
+  const inbox = await teamNotesFor(me, 'id, ts, created_by, to_role, title, note, coins, status', 30, 10);   // #682
   const [sent] = await db.execute("SELECT id, ts, created_by, to_role, title, coins, status FROM pm_handovers WHERE status = 'open' AND kind = 'note' AND created_by = ? ORDER BY id DESC LIMIT 20", [me]);
   const [done] = await db.execute("SELECT id, ts, created_by, to_role, title, coins, status, done_ts, outcome FROM pm_handovers WHERE status = 'done' AND kind = 'note' AND (to_role IN (?, 'all') OR created_by = ?) ORDER BY done_ts DESC LIMIT 6", [me, me]);
   const [tMine] = await db.execute("SELECT id, ts, created_by, to_role, title, note, coins, status, kind, owner, state, due_ts FROM pm_handovers WHERE kind = 'task' AND status = 'open' AND owner = ? ORDER BY id ASC LIMIT 20", [me]);   // #575
@@ -32853,7 +32876,7 @@ async function pmBossInput(kind, led, sc) {
   const [rv] = await db.execute("SELECT DATE_FORMAT(at, '%Y-%m-%d') AS at, review FROM agent_reviews ORDER BY id DESC LIMIT 1").catch(() => [[]]);
   const [prev] = await db.execute('SELECT id, at, kind, headline, memo, result FROM pm_boss_reviews WHERE memo IS NOT NULL ORDER BY id DESC LIMIT 1');
   const [specs] = await db.execute("SELECT id, title, status FROM spec_threads WHERE source = 'pm_agent' ORDER BY id DESC LIMIT 5").catch(() => [[]]);
-  const [notes] = await db.execute("SELECT id, ts, created_by, to_role, title, note FROM pm_handovers WHERE status = 'open' AND kind = 'note' AND to_role IN ('pm_agent', 'all') ORDER BY id ASC LIMIT 10");   // #575 tasks are answered by task runs (#577)
+  const notes = await teamNotesFor('pm_agent', 'id, ts, created_by, to_role, title, note', 10, 5);   // #682 PM note 883: its own notes first   // #575 tasks are answered by task runs (#577)
   // #577 desk #52 D6 (Bryan 6 Oct "yes"): READ-ONLY context from Bryan's side - his PM thread's standing decisions and session checkpoint,
   // and his own last 20 trades. Data for judgement only: the PM agent never acts on his coins, loops, alerts or rules.
   const [pd] = await db.execute("SELECT id, DATE_FORMAT(created_at, '%Y-%m-%d') AS d, principle_tag, related_symbol, conviction, LEFT(decision, 300) AS decision FROM pm_decisions WHERE status = 'active' ORDER BY id DESC LIMIT 10").catch(() => [[]]);
@@ -33392,7 +33415,7 @@ async function pmWatchInput() {
   const [lr] = await db.execute('SELECT run_id, trigger_kind, at FROM agent_decisions ORDER BY id DESC LIMIT 1').catch(() => [[]]);
   const [dec] = lr.length ? await db.execute("SELECT DATE_FORMAT(at, '%Y-%m-%d %H:%i') AS at, symbol, side, usd, status, drop_reason, LEFT(thesis, 200) AS thesis, tool_key, fill_price FROM agent_decisions WHERE run_id = ? ORDER BY id LIMIT 20", [lr[0].run_id]).catch(() => [[]]) : [[]];
   const led = await readAgentLedger().catch(() => null), sc = led ? await agentScorecard().catch(() => null) : null;
-  const [notes] = await db.execute("SELECT id, created_by, to_role, title, note FROM pm_handovers WHERE status = 'open' AND kind = 'note' AND to_role IN ('pm_agent', 'all') ORDER BY id ASC LIMIT 10").catch(() => [[]]);
+  const notes = await teamNotesFor('pm_agent', 'id, created_by, to_role, title, note', 10, 5).catch(() => []);   // #682
   const [pd] = await db.execute("SELECT id, DATE_FORMAT(created_at, '%Y-%m-%d') AS d, principle_tag, related_symbol, conviction, LEFT(decision, 300) AS decision FROM pm_decisions WHERE status = 'active' ORDER BY id DESC LIMIT 10").catch(() => [[]]);
   const [ck] = await db.execute("SELECT preference_value, DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i') AS at FROM trader_profile WHERE preference_key = 'session_checkpoint_pm'").catch(() => [[]]);
   const [wk] = await db.execute("SELECT preference_value, DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i') AS at FROM trader_profile WHERE preference_key = 'pm_agent_checkpoint'").catch(() => [[]]);

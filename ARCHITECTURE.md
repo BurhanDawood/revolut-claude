@@ -212,6 +212,12 @@ The **trade detector** (`previousBalances`, the 5-min loop, its full-exit check 
 ### 2.8 Reconciliation (#55)
 Nightly at 3 AM: compares Revolut `/balances` (available) + Kraken balances against non-legacy tranche sums per `symbol,exchange`. Tolerance 0.5%; skips untracked/dust; tags `system > available` as possible open-order (a resting limit reserves coin). Telegram only on *new* drift. This institutionalised the manual ground-truth check that originally caught the #47 phantom-tranche bug.
 
+### 2.8o Notes reach their reader; paper buy rail; stops only rise (#682, PM notes 883, 825, 839)
+
+- `teamNotesFor(role, cols, own, all)`: notes addressed to the reader first (oldest first), then the newest notes to `all` from the last 7 days. Used by the PM agent's review and watch (10 + 5), `team_notes list` (30 + 10) and the claude_pm handover list. Before, each took the oldest open notes "to X or all": from 9 Dec the hourly leverage notes to `all` filled pm_agent's 10 slots and three reviews read 0 coach notes.
+- System notes to `all` are closed automatically after 24 h. The leverage reset signal now tells (Telegram + note) only when a new state holds 3 hourly snapshots (`LEV.hold_n`, `system_config.lev_reset_pending`).
+- Paper trader: a buy is dropped (`btc_gate_shut`) unless `regime_gate.btc.status` is `pass` (`agentGateOpen`; `agent_config gate_buy_rail: false` turns it off). A stop move below the current stop of a held position is dropped (`stop_move_down`). The prompt says a note is not a stop move.
+
 ### 2.8n Useful / noise on PM findings (#681, desk #68 part 2)
 
 - `app_inbox.mark` (useful | noise | read | NULL). `POST /api/app/inbox/mark {id, mark}` (in `DASHBOARD_WRITES`, dashboard key only): fixed allow-list (+ `clear`), 60 an hour checked before any DB read, and only rows of family `pmfind` can be marked. Never touches `pm_notes` (Fable N4/N6; Fable unavailable, built to its conditions on Bryan's word).
@@ -532,6 +538,7 @@ The **`dev_log`** and the spec desk are the live boards. Open after the 13 Oct s
 
 | Batch | Date | What changed |
 | --- | --- | --- |
+| #682 | 2026-12-14 | Notes reach their reader (own notes first; system notes to all auto-close after 24 h; leverage flip needs 3 h); paper buy refused unless the BTC gate passes; paper stops only rise (§2.8o). Paper only. |
 | #681 | 2026-12-08 | Useful / Noise buttons on PM findings in the feed, read back by the PM thread (§2.8n, desk #68 part 2). New dashboard write route /api/app/inbox/mark. |
 | #680 | 2026-12-08 | His buy/sell decisions scored 7 days on vs BTC, system trades in their own column (§2.8m, desk #70 H5). Records only. |
 | #679 | 2026-12-08 | "You vs the trader" on the /agent page (percentages only) and in the PM agent's reviews (§2.8l, desk #70 phase 3). |
