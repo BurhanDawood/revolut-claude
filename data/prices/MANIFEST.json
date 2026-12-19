@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "exported_at": "2026-12-19T10:07:11.755Z",
+  "server_sha": "83292715",
+  "workflow_run_id": "50474090747",
+  "tables": {
+    "hourly": {
+      "file": "hourly.ndjson.gz",
+      "source_table": "price_intraday_hourly",
+      "rows": 633112,
+      "symbols": 78,
+      "first": "2025-12-19T03:00:00.000Z",
+      "last": "2026-12-19T03:00:00.000Z",
+      "first_t": 1766113200,
+      "last_t": 1797649200,
+      "bytes": 8057874,
+      "sha256": "acfe20ea11ae51170321bf6efdd31da740a8191f71c445c1b4416f583416088f"
+    },
+    "daily": {
+      "file": "daily.ndjson.gz",
+      "source_table": "price_daily_ohlc",
+      "rows": 87928,
+      "symbols": 341,
+      "first": "2023-08-20",
+      "last": "2026-12-18",
+      "bytes": 1308410,
+      "sha256": "c277cfec69f0ea58888d71209c1b2fed1a0d5b7275390069d5f56e1c31f953de"
+    }
+  }
+}
